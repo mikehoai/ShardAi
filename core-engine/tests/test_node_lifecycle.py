@@ -19,7 +19,11 @@ import pytest
 
 import main as main_module
 from main import (
+    DEFAULT_PLACEHOLDER_NODE_IDS,
+    LocalNodeRuntime,
     _heartbeat_interval_seconds,
+    _lan_peers_for_room,
+    disambiguate_default_node_id,
     runtime,
     start_node,
     stop_node,
@@ -1270,3 +1274,237 @@ async def test_build_heartbeat_request_clamps_low_allocated_ram_to_min_two_gb(
     assert await runtime.maybe_send_tracker_heartbeat(force=True) is True
     assert len(posted_payloads) == 1
     assert posted_payloads[0]["ram_gb"] == 2
+
+
+def test_disambiguate_default_node_id_all_placeholders_and_long_hostname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #100: All 3 placeholder IDs produce unique <=64-byte colon-free IDs; custom IDs stay unchanged."""
+    assert DEFAULT_PLACEHOLDER_NODE_IDS == frozenset(
+        {"shardai-client-01", "local-node-01", "shardai-cli-node"}
+    )
+
+    monkeypatch.setattr("socket.gethostname", lambda: "ubuntu")
+    for placeholder in sorted(DEFAULT_PLACEHOLDER_NODE_IDS):
+        first = disambiguate_default_node_id(placeholder, 49152)
+        second = disambiguate_default_node_id(placeholder, 49152)
+        assert first != second
+        assert first.startswith(f"{placeholder}-ubuntu-49152-")
+        assert second.startswith(f"{placeholder}-ubuntu-49152-")
+        for candidate in (first, second):
+            assert len(candidate.encode("utf-8")) <= 64
+            assert ":" not in candidate
+            assert all(ord(ch) >= 32 and ord(ch) != 127 for ch in candidate)
+
+    # 80-character hostname with colons and control characters: host_slug truncates first,
+    # preserving `-{bound_port}-{suffix}` strictly within 64 bytes.
+    long_dirty_host = "bad:host\x00\x1f-" + ("x" * 80) + ".example.local"
+    monkeypatch.setattr("socket.gethostname", lambda: long_dirty_host)
+    for placeholder in sorted(DEFAULT_PLACEHOLDER_NODE_IDS):
+        disambiguated = disambiguate_default_node_id(
+            placeholder, 65535, instance_suffix="a1b2c3d4"
+        )
+        assert len(disambiguated.encode("utf-8")) <= 64
+        assert disambiguated.endswith("-65535-a1b2c3d4")
+        assert disambiguated.startswith(f"{placeholder}-")
+        assert ":" not in disambiguated
+        assert all(ord(ch) >= 32 and ord(ch) != 127 for ch in disambiguated)
+
+    # Explicit custom node IDs must remain untouched.
+    assert disambiguate_default_node_id("my-custom-node", 49152) == "my-custom-node"
+    assert disambiguate_default_node_id("worker-alpha-01", 49152) == "worker-alpha-01"
+
+
+@pytest.mark.asyncio
+async def test_default_cli_nodes_same_room_do_not_collide_or_self_filter(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Issue #100: Two default CLI nodes on identical host+port stay distinct, stable on restart, and discover each other."""
+    _enable_tracker(monkeypatch)
+    _stub_fast_local_env(monkeypatch, tmp_path)
+    monkeypatch.setattr("socket.gethostname", lambda: "ubuntu")
+    monkeypatch.setattr(runtime, "start_p2p_listener", AsyncMock(return_value=49152))
+    monkeypatch.setattr(
+        runtime.upnp_mapper,
+        "ensure_port_mapped",
+        AsyncMock(return_value=False),
+    )
+
+    # Simulate two independent node runtimes running on machines with identical hostname & port.
+    runtime_a = LocalNodeRuntime()
+    runtime_b = LocalNodeRuntime()
+    assert runtime_a.instance_id_suffix != runtime_b.instance_id_suffix
+
+    id_a = disambiguate_default_node_id(
+        "shardai-cli-node", 49152, instance_suffix=runtime_a.instance_id_suffix
+    )
+    id_b = disambiguate_default_node_id(
+        "shardai-cli-node", 49152, instance_suffix=runtime_b.instance_id_suffix
+    )
+    assert id_a != id_b
+    assert len(id_a.encode("utf-8")) <= 64
+    assert len(id_b.encode("utf-8")) <= 64
+
+    # Verify runtime stability across stop/start restarts and heartbeats.
+    original_suffix = runtime.instance_id_suffix
+    try:
+        runtime.instance_id_suffix = runtime_a.instance_id_suffix
+        shared_peers_payload = [
+            {
+                "peer_id": id_a,
+                "ip_address": "10.0.0.10",
+                "port": 49152,
+                "shard_layer_start": 0,
+                "shard_layer_end": 15,
+                "role": "primary",
+                "available_ram_gb": 8.0,
+                "room_id": "cli-room",
+            },
+            {
+                "peer_id": id_b,
+                "ip_address": "10.0.0.11",
+                "port": 49152,
+                "shard_layer_start": 16,
+                "shard_layer_end": 31,
+                "role": "primary",
+                "available_ram_gb": 8.0,
+                "room_id": "cli-room",
+            },
+        ]
+
+        def _tracker_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/announce":
+                return httpx.Response(
+                    200,
+                    json={
+                        "assigned_start_layer": 0,
+                        "assigned_end_layer": 15,
+                        "role": "primary",
+                        "peers": shared_peers_payload,
+                    },
+                )
+            if request.url.path == "/rooms":
+                return httpx.Response(200, json={"rooms": []})
+            if request.url.path.startswith("/peers/"):
+                return httpx.Response(200, json={"peers": shared_peers_payload})
+            return httpx.Response(200, json={})
+
+        runtime.tracker_client = _make_mock_tracker(_tracker_handler)
+
+        res1 = await start_node(
+            StartNodeRequest(
+                node_id="shardai-cli-node",
+                model_id="meta-llama/Llama-3.1-8B-Instruct",
+                network_mode=NetworkMode.INTERNET,
+                room_id="cli-room",
+                ram_gb=8,
+                shared_ram_gb=8,
+                max_ram_mb=8192,
+                p2p_listen_port=49152,
+                shard_layer_start=0,
+                shard_layer_end=15,
+                total_layers=32,
+            )
+        )
+        assert res1.node_id == id_a
+        assert [p.peer_id for p in res1.peers] == [id_b]
+        hb_req = runtime._build_heartbeat_request()
+        assert hb_req is not None
+        assert hb_req.node_id == id_a
+
+        # Restarting the same runtime keeps the exact same node_id.
+        await stop_node()
+        res2 = await start_node(
+            StartNodeRequest(
+                node_id="shardai-cli-node",
+                model_id="meta-llama/Llama-3.1-8B-Instruct",
+                network_mode=NetworkMode.INTERNET,
+                room_id="cli-room",
+                ram_gb=8,
+                shared_ram_gb=8,
+                max_ram_mb=8192,
+                p2p_listen_port=res1.p2p_listen_port or 49152,
+                shard_layer_start=0,
+                shard_layer_end=15,
+                total_layers=32,
+            )
+        )
+        assert res2.node_id == id_a
+
+        # Node B (different runtime instance) does not self-filter Node A in cloud or LAN discovery.
+        await stop_node()
+        runtime.instance_id_suffix = runtime_b.instance_id_suffix
+        res_b = await start_node(
+            StartNodeRequest(
+                node_id="shardai-cli-node",
+                model_id="meta-llama/Llama-3.1-8B-Instruct",
+                network_mode=NetworkMode.INTERNET,
+                room_id="cli-room",
+                ram_gb=8,
+                shared_ram_gb=8,
+                max_ram_mb=8192,
+                p2p_listen_port=49152,
+                shard_layer_start=16,
+                shard_layer_end=31,
+                total_layers=32,
+            )
+        )
+        assert res_b.node_id == id_b
+        assert [p.peer_id for p in res_b.peers] == [id_a]
+
+        lan_beacons = [
+            {
+                "node_id": id_a,
+                "room_id": "cli-room",
+                "ip": "10.0.0.10",
+                "p2p_port": 49152,
+                "shard_layer_start": 0,
+                "shard_layer_end": 15,
+                "role": "primary",
+                "ram_gb": 8.0,
+            },
+            {
+                "node_id": id_b,
+                "room_id": "cli-room",
+                "ip": "10.0.0.11",
+                "p2p_port": 49152,
+                "shard_layer_start": 16,
+                "shard_layer_end": 31,
+                "role": "primary",
+                "ram_gb": 8.0,
+            },
+        ]
+        assert [
+            p.peer_id
+            for p in _lan_peers_for_room(
+                lan_beacons, room_id="cli-room", self_node_id=id_a, total_layers=32
+            )
+        ] == [id_b]
+        assert [
+            p.peer_id
+            for p in _lan_peers_for_room(
+                lan_beacons, room_id="cli-room", self_node_id=id_b, total_layers=32
+            )
+        ] == [id_a]
+
+        # Explicit custom node_id passes through unchanged.
+        await stop_node()
+        res_custom = await start_node(
+            StartNodeRequest(
+                node_id="explicit-custom-cli-node",
+                model_id="meta-llama/Llama-3.1-8B-Instruct",
+                network_mode=NetworkMode.INTERNET,
+                room_id="cli-room",
+                ram_gb=8,
+                shared_ram_gb=8,
+                max_ram_mb=8192,
+                p2p_listen_port=49152,
+                shard_layer_start=0,
+                shard_layer_end=31,
+                total_layers=32,
+            )
+        )
+        assert res_custom.node_id == "explicit-custom-cli-node"
+    finally:
+        runtime.instance_id_suffix = original_suffix
