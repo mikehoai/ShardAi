@@ -721,3 +721,100 @@ def test_chat_accepts_loopback_status_api_base_url(
         ("http://127.0.0.1:8000/status", None),
         ("http://localhost:8000/v1/chat/completions", "Bearer sk-shard-secret-bearer"),
     ]
+
+
+@pytest.mark.parametrize(
+    "bad_tracker_url",
+    [
+        "https://tracker.example\nExecStartPre=/bin/evil",
+        "https://tracker.example\rExecStartPre=/bin/evil",
+        "https://tracker.example\x00",
+        "https://tracker.example\tfoo",
+        "https://tracker.example LD_PRELOAD=/tmp/evil.so",
+        'https://tracker.example/"evil',
+        "https://tracker.example/'evil",
+        "https://tracker.example\\evil",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "https:///no-host",
+        "https://tracker.example:99999",
+    ],
+)
+def test_render_systemd_unit_rejects_malicious_tracker_url(bad_tracker_url: str) -> None:
+    """render_systemd_unit rejects directive injection and invalid tracker_url values."""
+    with pytest.raises(ValueError):
+        render_systemd_unit(exec_path="/usr/bin/shardai", tracker_url=bad_tracker_url)
+
+    res = runner.invoke(cli_app, ["service", "unit", "--tracker-url", bad_tracker_url])
+    assert res.exit_code == 1
+    assert res.exception is None or isinstance(res.exception, SystemExit)
+
+
+def test_service_install_fails_cleanly_on_invalid_tracker_url(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """shardai service install catches ValueError from render_systemd_unit and exits cleanly."""
+    monkeypatch.setattr("shard_engine.cli.platform.system", lambda: "Linux")
+    monkeypatch.setattr(
+        "shard_engine.cli.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in ("shardai", "systemctl") else None,
+    )
+    monkeypatch.setattr(
+        "shard_engine.cli.get_systemd_unit_path",
+        lambda _scope: tmp_path / "shardai.service",
+    )
+
+    res = runner.invoke(
+        cli_app,
+        ["service", "install", "--tracker-url", "https://tracker.example\nExecStartPre=/bin/evil"],
+    )
+    assert res.exit_code == 1
+    assert "control characters" in res.output
+    assert res.exception is None or isinstance(res.exception, SystemExit)
+
+
+@pytest.mark.parametrize(
+    "bad_exec_path",
+    [
+        "/usr/bin/shardai\nExecStartPre=/bin/evil",
+        "/usr/bin/shardai\rExecStartPre=/bin/evil",
+        "/usr/bin/shardai\x00",
+        "\t/usr/bin/shardai",
+        "shardai",
+        "./shardai",
+        "-/usr/bin/shardai",
+        "+/usr/bin/shardai",
+        "@/usr/bin/shardai",
+    ],
+)
+def test_render_systemd_unit_rejects_malicious_exec_path(bad_exec_path: str) -> None:
+    """render_systemd_unit rejects control characters, relative paths, and systemd prefixes."""
+    with pytest.raises(ValueError):
+        render_systemd_unit(exec_path=bad_exec_path)
+
+
+def test_render_systemd_unit_systemd_escaping_for_valid_inputs() -> None:
+    """render_systemd_unit escapes spaces, quotes, backslashes, and % specifiers for systemd."""
+    spaced_unit = render_systemd_unit(exec_path="/opt/Shard Ai/bin/shardai")
+    assert 'ExecStart="/opt/Shard Ai/bin/shardai" serve --host 127.0.0.1 --port 8000' in spaced_unit
+
+    specifier_unit = render_systemd_unit(
+        exec_path="/opt/100%/bin/shardai",
+        tracker_url="https://network.shardai.online/%h",
+    )
+    assert "ExecStart=/opt/100%%/bin/shardai serve --host 127.0.0.1 --port 8000" in specifier_unit
+    assert "Environment=SHARDAI_TRACKER_URL=https://network.shardai.online/%%h" in specifier_unit
+
+    quoted_unit = render_systemd_unit(exec_path='/opt/dir"a\\b;%h/shardai')
+    assert (
+        'ExecStart="/opt/dir\\"a\\\\b;%%h/shardai" serve --host 127.0.0.1 --port 8000'
+        in quoted_unit
+    )
+
+    default_unit = render_systemd_unit(
+        exec_path="   ",
+        tracker_url="https://network.shardai.online",
+    )
+    assert "ExecStart=/usr/bin/shardai serve --host 127.0.0.1 --port 8000" in default_unit
+    assert "Environment=SHARDAI_TRACKER_URL=https://network.shardai.online" in default_unit

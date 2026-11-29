@@ -8,13 +8,13 @@ import importlib.util
 import os
 from pathlib import Path
 import platform
-import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import time
 from typing import Literal
+from urllib.parse import urlsplit
 
 from models.downloader import get_shardai_home
 
@@ -407,6 +407,53 @@ def detect_accelerator() -> dict[str, object]:
     }
 
 
+def _has_control_chars(value: str) -> bool:
+    """Return True if `value` contains ASCII control characters or DEL."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _format_systemd_exec_path(exec_path: str) -> str:
+    """Validate and escape an executable path for a `systemd` `ExecStart=` directive."""
+    if _has_control_chars(exec_path):
+        raise ValueError("exec_path must not contain control characters or newlines.")
+    cleaned_exec = exec_path.strip() or "/usr/bin/shardai"
+    if not cleaned_exec.startswith("/"):
+        raise ValueError(
+            "exec_path must be an absolute POSIX path starting with '/'."
+        )
+
+    escaped_exec = cleaned_exec.replace("%", "%%")
+    if any(ch.isspace() or ch in {'"', "'", "\\", ";", "$"} for ch in cleaned_exec):
+        escaped_exec = escaped_exec.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped_exec}"'
+    return escaped_exec
+
+
+def _validate_systemd_tracker_url(tracker_url: str | None) -> str | None:
+    """Validate and escape `tracker_url` for a `systemd` `Environment=` directive."""
+    if tracker_url is None:
+        return None
+    if _has_control_chars(tracker_url):
+        raise ValueError("tracker_url must not contain control characters or newlines.")
+    cleaned_url = tracker_url.strip()
+    if not cleaned_url:
+        return None
+    if any(ch.isspace() or ch in {'"', "'", "\\"} for ch in cleaned_url):
+        raise ValueError(
+            "tracker_url must not contain whitespace, quotes, or backslashes."
+        )
+
+    parsed = urlsplit(cleaned_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("tracker_url must be an http:// or https:// URL with a host.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"tracker_url contains an invalid port: {exc}") from exc
+
+    return cleaned_url.replace("%", "%%")
+
+
 def render_systemd_unit(
     exec_path: str,
     host: str = "127.0.0.1",
@@ -422,8 +469,8 @@ def render_systemd_unit(
     if scope not in ("user", "system"):
         raise ValueError(f"Scope must be 'user' or 'system'; got '{scope}'.")
 
-    cleaned_exec = exec_path.strip() or "/usr/bin/shardai"
-    quoted_exec = shlex.quote(cleaned_exec) if " " in cleaned_exec else cleaned_exec
+    quoted_exec = _format_systemd_exec_path(exec_path)
+    safe_tracker_url = _validate_systemd_tracker_url(tracker_url)
     exec_parts = [quoted_exec, "serve", "--host", safe_host, "--port", str(port)]
     if offline:
         exec_parts.append("--offline")
@@ -448,8 +495,8 @@ def render_systemd_unit(
             else "EnvironmentFile=-%h/.config/shardai/shardai.env"
         ),
     ]
-    if tracker_url and tracker_url.strip():
-        lines.append(f"Environment=SHARDAI_TRACKER_URL={tracker_url.strip()}")
+    if safe_tracker_url is not None:
+        lines.append(f"Environment=SHARDAI_TRACKER_URL={safe_tracker_url}")
     if offline:
         lines.append("Environment=SHARDAI_OFFLINE_MODE=true")
 
