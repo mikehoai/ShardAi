@@ -1467,6 +1467,60 @@ async def test_direct_url_split_magic_across_tiny_chunks_aborts_early_or_accepts
     assert has_gguf_magic(ok_path)
 
 
+@pytest.mark.asyncio
+async def test_direct_url_cancellation_cleans_up_part_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a direct-URL download mid-stream propagates CancelledError and unlinks `.gguf.part`."""
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "false")
+    url = "https://cdn.example.test/models/cancelled-mid-stream.gguf"
+    ready_to_cancel = asyncio.Event()
+    never_finishes = asyncio.Event()
+
+    class _CancellableStream(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield GGUF_MAGIC + b"\x03\x00\x00\x00" + (b"\x01" * 4096)
+            # Resuming after yield means chunk 1 was already written into `.gguf.part`.
+            ready_to_cancel.set()
+            await never_finishes.wait()
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = _CancellableStream()
+    downloader = _make_downloader(
+        tmp_path,
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                status_code=200,
+                headers={"Content-Length": str(50 * 1024 * 1024)},
+                stream=stream,
+            )
+        ),
+    )
+    target_path = downloader.resolve_direct_url_path(url)
+    part_path = target_path.with_suffix(target_path.suffix + ".part")
+
+    download_task = asyncio.create_task(
+        downloader.ensure_model_downloaded(url, source_type="direct_url")
+    )
+    await asyncio.wait_for(ready_to_cancel.wait(), timeout=5.0)
+    assert part_path.exists()
+    assert not target_path.exists()
+
+    download_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await download_task
+
+    assert stream.closed is True
+    assert not part_path.exists()
+    assert not target_path.exists()
+
+
 def test_featured_unsloth_models_in_default_catalog_and_endpoint_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
