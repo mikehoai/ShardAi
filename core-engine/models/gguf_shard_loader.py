@@ -18,6 +18,7 @@ loading unowned layers into RAM or pre-dequantizing full weight matrices:
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 import logging
 import math
@@ -31,6 +32,7 @@ import torch  # type: ignore[import-not-found]
 import torch.nn as nn  # type: ignore[import-not-found]
 import torch.nn.functional as F  # type: ignore[import-not-found]
 
+from models.downloader import resolve_split_gguf_part_paths
 from models.ggml_native import (
     GGML_TENSOR_ALIGNMENT,
     NATIVE_QUANTIZED_GGML_TYPES,
@@ -160,11 +162,13 @@ class GgufTensorInfo:
     ggml_type: int
     rel_offset: int
     nbytes: int
+    file_path: Path | None = None
+    data_offset: int | None = None
 
 
 @dataclass
 class GgufFileIndex:
-    """Parsed GGUF v2/v3 header metadata and tensor table without loading tensor payloads."""
+    """Parsed GGUF v2/v3 header metadata and tensor index without loading tensor payloads."""
 
     path: Path
     version: int
@@ -177,6 +181,7 @@ class GgufFileIndex:
     file_size: int
     tokens_value_offset: int | None = None
     vocab_size_from_tokens: int | None = None
+    part_paths: tuple[Path, ...] = ()
 
 
 @dataclass
@@ -337,8 +342,8 @@ def _skip_large_string_array_fast(f: BinaryIO, count: int) -> None:
             f.seek(slen, 1)
 
 
-def read_gguf_header_and_tensors(gguf_path: Path) -> GgufFileIndex:
-    """Parse GGUF v2/v3 header metadata and tensor index with strict bounds checks."""
+def _read_single_gguf_part(gguf_path: Path) -> GgufFileIndex:
+    """Parse one GGUF v2/v3 file's header metadata and tensor table with strict bounds checks."""
     if not gguf_path.is_file():
         raise FileNotFoundError(f"GGUF file not found: {gguf_path}")
     file_size = gguf_path.stat().st_size
@@ -426,7 +431,7 @@ def read_gguf_header_and_tensors(gguf_path: Path) -> GgufFileIndex:
         if alignment <= 0 or (alignment & (alignment - 1)) != 0:
             raise ValueError(f"Invalid GGUF alignment: {alignment}")
 
-        tensors: dict[str, GgufTensorInfo] = {}
+        raw_tensors: list[tuple[str, tuple[int, ...], int, int, int]] = []
         for _ in range(tensor_count):
             t_name = _read_gguf_string(f)
             nd_raw = f.read(4)
@@ -444,14 +449,7 @@ def read_gguf_header_and_tensors(gguf_path: Path) -> GgufFileIndex:
                 raise EOFError(f"Unexpected EOF reading type/offset for tensor '{t_name}'")
             ggml_type, rel_offset = struct.unpack("<IQ", meta_raw)
             nbytes = _compute_ggml_nbytes(dims_gguf, int(ggml_type))
-            tensors[t_name] = GgufTensorInfo(
-                name=t_name,
-                dims_gguf=dims_gguf,
-                shape_pt=tuple(reversed(dims_gguf)),
-                ggml_type=int(ggml_type),
-                rel_offset=int(rel_offset),
-                nbytes=nbytes,
-            )
+            raw_tensors.append((t_name, dims_gguf, int(ggml_type), int(rel_offset), nbytes))
 
         pos = f.tell()
         data_offset = ((pos + alignment - 1) // alignment) * alignment
@@ -460,12 +458,23 @@ def read_gguf_header_and_tensors(gguf_path: Path) -> GgufFileIndex:
                 f"GGUF data_offset ({data_offset}) exceeds file_size ({file_size})"
             )
 
-        for t_info in tensors.values():
-            end_pos = data_offset + t_info.rel_offset + t_info.nbytes
+        tensors: dict[str, GgufTensorInfo] = {}
+        for t_name, dims_gguf, ggml_type, rel_offset, nbytes in raw_tensors:
+            end_pos = data_offset + rel_offset + nbytes
             if end_pos > file_size:
                 raise ValueError(
-                    f"Truncated GGUF tensor '{t_info.name}': end offset {end_pos} > file_size {file_size}"
+                    f"Truncated GGUF tensor '{t_name}': end offset {end_pos} > file_size {file_size}"
                 )
+            tensors[t_name] = GgufTensorInfo(
+                name=t_name,
+                dims_gguf=dims_gguf,
+                shape_pt=tuple(reversed(dims_gguf)),
+                ggml_type=ggml_type,
+                rel_offset=rel_offset,
+                nbytes=nbytes,
+                file_path=gguf_path,
+                data_offset=data_offset,
+            )
 
     return GgufFileIndex(
         path=gguf_path,
@@ -479,6 +488,52 @@ def read_gguf_header_and_tensors(gguf_path: Path) -> GgufFileIndex:
         file_size=file_size,
         tokens_value_offset=tokens_value_offset,
         vocab_size_from_tokens=vocab_size_from_tokens,
+        part_paths=(gguf_path,),
+    )
+
+
+def read_gguf_header_and_tensors(gguf_path: Path) -> GgufFileIndex:
+    """Parse single-file or multi-part split GGUF v2/v3 headers and tensor tables."""
+    part_paths, is_split = resolve_split_gguf_part_paths(gguf_path)
+    if not is_split:
+        return _read_single_gguf_part(gguf_path)
+
+    for part_path in part_paths:
+        if not part_path.is_file():
+            raise FileNotFoundError(f"Missing GGUF split part: {part_path}")
+
+    part1_index = _read_single_gguf_part(part_paths[0])
+    merged_metadata = dict(part1_index.metadata)
+    merged_tensors = dict(part1_index.tensors)
+    total_file_size = part1_index.file_size
+    total_tensor_count = part1_index.tensor_count
+
+    for part_path in part_paths[1:]:
+        part_index = _read_single_gguf_part(part_path)
+        for key, value in part_index.metadata.items():
+            merged_metadata.setdefault(key, value)
+        for t_name, t_info in part_index.tensors.items():
+            if t_name in merged_tensors:
+                raise ValueError(
+                    f"Duplicate tensor '{t_name}' across split GGUF parts ({part_path.name})"
+                )
+            merged_tensors[t_name] = t_info
+        total_tensor_count += part_index.tensor_count
+        total_file_size += part_index.file_size
+
+    return GgufFileIndex(
+        path=part_paths[0],
+        version=part1_index.version,
+        alignment=part1_index.alignment,
+        tensor_count=total_tensor_count,
+        kv_count=part1_index.kv_count,
+        metadata=merged_metadata,
+        tensors=merged_tensors,
+        data_offset=part1_index.data_offset,
+        file_size=total_file_size,
+        tokens_value_offset=part1_index.tokens_value_offset,
+        vocab_size_from_tokens=part1_index.vocab_size_from_tokens,
+        part_paths=tuple(part_paths),
     )
 
 
@@ -1696,9 +1751,30 @@ def _build_model_config_from_gguf(index: GgufFileIndex) -> GgufModelConfig:
     )
 
 
-def _read_tensor_raw_u8(f: BinaryIO, index: GgufFileIndex, t_info: GgufTensorInfo) -> torch.Tensor:
+def _resolve_tensor_stream_and_offset(
+    handles: BinaryIO | Mapping[Path, BinaryIO],
+    index: GgufFileIndex,
+    t_info: GgufTensorInfo,
+) -> tuple[BinaryIO, int]:
+    """Resolve the binary stream and `data_offset` for `t_info` across single or split parts."""
+    data_offset = t_info.data_offset if t_info.data_offset is not None else index.data_offset
+    if isinstance(handles, Mapping):
+        target_path = t_info.file_path if t_info.file_path is not None else index.path
+        stream = handles.get(target_path)
+        if stream is None:
+            raise FileNotFoundError(f"GGUF split part not found or not open: {target_path}")
+        return stream, data_offset
+    return handles, data_offset
+
+
+def _read_tensor_raw_u8(
+    f: BinaryIO | Mapping[Path, BinaryIO],
+    index: GgufFileIndex,
+    t_info: GgufTensorInfo,
+) -> torch.Tensor:
     """Seek-read raw tensor bytes as a 32-byte-aligned 1D `torch.uint8` tensor."""
-    f.seek(index.data_offset + t_info.rel_offset)
+    stream, data_offset = _resolve_tensor_stream_and_offset(f, index, t_info)
+    stream.seek(data_offset + t_info.rel_offset)
     nbytes = int(t_info.nbytes)
     if nbytes == 0:
         return torch.empty(0, dtype=torch.uint8, device="cpu")
@@ -1707,7 +1783,7 @@ def _read_tensor_raw_u8(f: BinaryIO, index: GgufFileIndex, t_info: GgufTensorInf
     mv = memoryview(buf.numpy())
     read_total = 0
     while read_total < nbytes:
-        chunk_len = f.readinto(mv[read_total:])
+        chunk_len = stream.readinto(mv[read_total:])
         if not chunk_len:
             raise EOFError(f"Unexpected EOF reading tensor '{t_info.name}'")
         read_total += chunk_len
@@ -1715,7 +1791,7 @@ def _read_tensor_raw_u8(f: BinaryIO, index: GgufFileIndex, t_info: GgufTensorInf
 
 
 def _read_tensor_dense(
-    f: BinaryIO,
+    f: BinaryIO | Mapping[Path, BinaryIO],
     index: GgufFileIndex,
     t_info: GgufTensorInfo,
     dtype: torch.dtype = torch.float32,
@@ -1728,7 +1804,7 @@ def _read_tensor_dense(
 
 
 def _make_linear_from_gguf(
-    f: BinaryIO,
+    f: BinaryIO | Mapping[Path, BinaryIO],
     index: GgufFileIndex,
     weight_name: str,
     bias_name: str | None = None,
@@ -1760,7 +1836,7 @@ def _make_linear_from_gguf(
 
 
 def _make_norm_from_gguf(
-    f: BinaryIO,
+    f: BinaryIO | Mapping[Path, BinaryIO],
     index: GgufFileIndex,
     tensor_name: str,
     *,
@@ -1778,7 +1854,7 @@ def _make_norm_from_gguf(
 def _build_layer_from_gguf(
     layer_idx: int,
     cfg: GgufModelConfig,
-    f: BinaryIO,
+    f: BinaryIO | Mapping[Path, BinaryIO],
     index: GgufFileIndex,
 ) -> GgufDecoderLayer:
     """Construct one `GgufDecoderLayer` by selectively seek-reading its quantized weights."""
@@ -2224,17 +2300,45 @@ def load_gguf_pytorch_shard(
     target_device = select_gguf_torch_device(device, kept_bytes=kept_bytes)
     budget_bytes = max(1, int(max_ram_mb * 0.80 * 1024 * 1024))
 
+    needed_part_paths: list[Path] = []
+    seen_paths: set[Path] = set()
+
+    def _add_tensor_part(t_info: GgufTensorInfo) -> None:
+        part_path = t_info.file_path if t_info.file_path is not None else index.path
+        if part_path not in seen_paths:
+            seen_paths.add(part_path)
+            needed_part_paths.append(part_path)
+
+    for idx in range(clamped_start, clamped_end + 1):
+        prefix = f"blk.{idx}."
+        for name, t_info in index.tensors.items():
+            if name.startswith(prefix):
+                _add_tensor_part(t_info)
+    if (is_head or is_tail) and "token_embd.weight" in index.tensors:
+        _add_tensor_part(index.tensors["token_embd.weight"])
+    if is_tail:
+        if "output_norm.weight" in index.tensors:
+            _add_tensor_part(index.tensors["output_norm.weight"])
+        if "output.weight" in index.tensors:
+            _add_tensor_part(index.tensors["output.weight"])
+    if not needed_part_paths:
+        needed_part_paths.append(index.path)
+
     kept_layers: list[GgufDecoderLayer] = []
-    with gguf_path.open("rb") as f:
+    with ExitStack() as stack:
+        file_handles: dict[Path, BinaryIO] = {
+            part_path: stack.enter_context(part_path.open("rb"))
+            for part_path in needed_part_paths
+        }
         for idx in range(clamped_start, clamped_end + 1):
-            kept_layers.append(_build_layer_from_gguf(idx, cfg, f, index))
+            kept_layers.append(_build_layer_from_gguf(idx, cfg, file_handles, index))
 
         container.layers = nn.ModuleList(kept_layers)
 
         if is_head and "token_embd.weight" in index.tensors:
             emb_info = index.tensors["token_embd.weight"]
             vocab_size, emb_dim = emb_info.shape_pt
-            emb_raw = _read_tensor_raw_u8(f, index, emb_info)
+            emb_raw = _read_tensor_raw_u8(file_handles, index, emb_info)
             embed_tokens = GgufQuantizedEmbedding(
                 raw_weight=emb_raw,
                 vocab_size=vocab_size,
@@ -2247,7 +2351,7 @@ def load_gguf_pytorch_shard(
 
         if is_tail:
             norm = _make_norm_from_gguf(
-                f,
+                file_handles,
                 index,
                 "output_norm.weight",
                 fallback_dim=hidden_dim,
@@ -2261,7 +2365,7 @@ def load_gguf_pytorch_shard(
             )
             if lm_tensor_name is not None:
                 lm_head = _make_linear_from_gguf(
-                    f,
+                    file_handles,
                     index,
                     lm_tensor_name,
                     chunk_out_rows=_DEFAULT_LM_HEAD_CHUNK_ROWS,

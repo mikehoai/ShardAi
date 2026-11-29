@@ -482,10 +482,34 @@ def _feed_file_prefix(
             remaining -= len(chunk)
 
 
+def resolve_split_gguf_part_paths(model_path: Path) -> tuple[list[Path], bool]:
+    """Resolve ordered sibling split GGUF paths for `model_path` and whether it is a split set."""
+    if model_path.is_dir():
+        return [model_path], False
+    part_names = expand_split_gguf_filenames(model_path.name)
+    if len(part_names) <= 1:
+        return [model_path], False
+    return [model_path.parent / part_name for part_name in part_names], True
+
+
 def compute_model_fingerprint(model_path: Path) -> str:
     """Compute a fast SHA-256 fingerprint from the first 10 MB + total size of a model artifact."""
     hasher = hashlib.sha256()
     if model_path.is_file():
+        part_paths, is_split = resolve_split_gguf_part_paths(model_path)
+        if is_split:
+            manifest_entries: list[str] = []
+            for part_path in part_paths:
+                if part_path.is_file():
+                    manifest_entries.append(f"{part_path.name}:{part_path.stat().st_size}")
+                else:
+                    manifest_entries.append(f"{part_path.name}:missing")
+            manifest = "|".join(manifest_entries)
+            hasher.update(f"split_gguf:{manifest}:".encode("utf-8"))
+            if part_paths[0].is_file():
+                _feed_file_prefix(part_paths[0], FINGERPRINT_HEAD_BYTES, hasher.update)
+            return hasher.hexdigest()
+
         total_size = model_path.stat().st_size
         hasher.update(f"file:{total_size}:".encode("utf-8"))
         _feed_file_prefix(model_path, FINGERPRINT_HEAD_BYTES, hasher.update)
