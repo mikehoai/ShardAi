@@ -45,6 +45,7 @@ from p2p.relay_envelope import (
 )
 from p2p.transport import (
     ACK_BYTE,
+    MAX_CONCURRENT_INCOMING_TCP_STREAMS,
     NACK_BYTE,
     PeerUnreachableError,
     congestion_monitor,
@@ -70,6 +71,7 @@ __all__ = [
     "InferenceRequestFrame",
     "IrohP2PTransport",
     "LanRoomBeacon",
+    "MAX_CONCURRENT_INCOMING_TCP_STREAMS",
     "MAX_ENDPOINT_IP_BYTES",
     "MAX_PEER_ID_BYTES",
     "NACK_BYTE",
