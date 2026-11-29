@@ -4,6 +4,9 @@ from collections.abc import Mapping
 from enum import StrEnum
 import math
 import os
+import re
+import secrets
+import socket
 from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
@@ -109,6 +112,40 @@ def validate_room_id(value: Any) -> str:
     if ":" in cleaned:
         raise ValueError("room_id must not contain ':'")
     return cleaned if cleaned else "public"
+
+
+DEFAULT_PLACEHOLDER_NODE_IDS: frozenset[str] = frozenset(
+    {"shardai-client-01", "local-node-01", "shardai-cli-node"}
+)
+_MAX_NODE_ID_BYTES: int = 64
+
+
+def disambiguate_default_node_id(
+    node_id: str,
+    bound_port: int,
+    instance_suffix: str | None = None,
+) -> str:
+    """Disambiguate placeholder node IDs into unique <=64-byte colon-free instance IDs."""
+    cleaned = node_id.strip()
+    if cleaned not in DEFAULT_PLACEHOLDER_NODE_IDS:
+        return node_id
+
+    raw_host = socket.gethostname().split(".")[0]
+    host_slug = (
+        re.sub(r"[^A-Za-z0-9-]+", "-", raw_host, flags=re.ASCII).strip("-") or "host"
+    )
+    raw_suffix = (
+        secrets.token_hex(4)
+        if instance_suffix is None
+        else re.sub(r"[^a-z0-9]+", "", instance_suffix.strip().lower(), flags=re.ASCII)
+    )
+    suffix = (raw_suffix or secrets.token_hex(4))[:8]
+    tail = f"-{bound_port}-{suffix}"
+    max_host_len = _MAX_NODE_ID_BYTES - len(cleaned) - 1 - len(tail)
+    if max_host_len >= 1:
+        truncated_host = host_slug[:max_host_len].rstrip("-") or "h"
+        return f"{cleaned}-{truncated_host}{tail}"
+    return f"{cleaned}{tail}"[:_MAX_NODE_ID_BYTES]
 
 
 class CatalogModelItem(BaseModel):

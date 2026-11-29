@@ -96,6 +96,7 @@ from shard_engine.memory_manager import (
     get_system_memory_info,
 )
 from shard_engine.schemas import (
+    DEFAULT_PLACEHOLDER_NODE_IDS,
     MAX_MODEL_LAYERS,
     CatalogModelItem,
     CatalogModelModality,
@@ -109,6 +110,7 @@ from shard_engine.schemas import (
     NetworkMode,
     NetworkStatus,
     coerce_non_negative_float,
+    disambiguate_default_node_id,
     NetworkStatusResponse,
     NodeState,
     NodeStatusResponse,
@@ -659,6 +661,7 @@ class LocalNodeRuntime:
 
     def __init__(self) -> None:
         self.state: NodeState = NodeState.STOPPED
+        self.instance_id_suffix: str = secrets.token_hex(4)
         self.node_id: str | None = None
         self.model_id: str | None = None
         self.model_path: str | None = None
@@ -4274,12 +4277,11 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                     "Could not start Iroh QUIC P2P transport (%s); continuing with TCP/Relay.",
                     quic_exc,
                 )
-        if request.node_id in ("shardai-client-01", "local-node-01"):
-            host_slug = (
-                re.sub(r"[^A-Za-z0-9-]+", "-", socket.gethostname().split(".")[0]).strip("-")
-                or "host"
-            )
-            request.node_id = f"{request.node_id}-{host_slug}-{bound_port}"[:64]
+        request.node_id = disambiguate_default_node_id(
+            request.node_id,
+            bound_port,
+            instance_suffix=runtime.instance_id_suffix,
+        )
 
         # 3. Announce to Cloudflare Tracker with `total_model_layers` + `max_layers_can_hold`
         #    and receive Cloud-orchestrated `assigned_start_layer`, `assigned_end_layer`, `role`.

@@ -487,3 +487,114 @@ def test_pyproject_scripts_and_install_scripts_exist() -> None:
     assert "llama_cpp" in build_ps1
     assert "--collect-all" in build_sh
     assert "llama_cpp" in build_sh
+
+
+def test_cli_create_join_and_legacy_node_id_passthrough_and_banner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #100: CLI passes shardai-cli-node or custom --node-id cleanly and displays effective node_id."""
+    start_payloads: list[dict[str, Any]] = []
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/rooms/check-join":
+            return httpx.Response(200, json={"allowed": True, "room_id": "test-room"})
+        if request.url.path == "/start-node":
+            body = json.loads(request.content.decode("utf-8"))
+            start_payloads.append(body)
+            effective_id = (
+                "shardai-cli-node-ubuntu-49152-deadbeef"
+                if body["node_id"] == "shardai-cli-node"
+                else body["node_id"]
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "state": "RUNNING",
+                    "node_id": effective_id,
+                    "model_id": body["model_id"],
+                    "room_id": body["room_id"],
+                    "role": "primary",
+                    "shard_layer_start": 0,
+                    "shard_layer_end": 31,
+                    "total_layers": 32,
+                    "allocated_ram_mb": 4096,
+                    "allocated_vram_mb": 0,
+                    "api_base_url": "http://127.0.0.1:8000/v1",
+                    "session_token": "sk-shard-test-token-12345",
+                    "is_swarm_ready": True,
+                    "coverage_percent": 100.0,
+                    "network_status": "online",
+                    "ssd_offload_active": False,
+                },
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setattr(
+        "shard_engine.cli._http_transport_override",
+        httpx.MockTransport(mock_handler),
+    )
+
+    # 1. Default `create` passes "shardai-cli-node" and displays effective node_id in banner.
+    res_default_create = runner.invoke(
+        cli_app,
+        ["create", "-model", "llama-3.1-8b", "-room", "test-room", "-ram", "4"],
+    )
+    assert res_default_create.exit_code == 0, res_default_create.stdout
+    assert start_payloads[-1]["node_id"] == "shardai-cli-node"
+    assert "shardai-cli-node-ubuntu-49152-deadbeef" in res_default_create.stdout
+
+    # 2. Custom `--node-id` on `create` passes through unchanged.
+    res_custom_create = runner.invoke(
+        cli_app,
+        [
+            "create",
+            "-model",
+            "llama-3.1-8b",
+            "-room",
+            "test-room",
+            "--node-id",
+            "custom-create-node",
+        ],
+    )
+    assert res_custom_create.exit_code == 0, res_custom_create.stdout
+    assert start_payloads[-1]["node_id"] == "custom-create-node"
+    assert "custom-create-node" in res_custom_create.stdout
+
+    # 3. Default `join` passes "shardai-cli-node", custom `--node-id` passes through unchanged.
+    res_default_join = runner.invoke(
+        cli_app,
+        ["join", "test-room", "-model", "llama-3.1-8b", "--json"],
+    )
+    assert res_default_join.exit_code == 0, res_default_join.stdout
+    assert start_payloads[-1]["node_id"] == "shardai-cli-node"
+    assert json.loads(res_default_join.stdout)["node_id"] == "shardai-cli-node-ubuntu-49152-deadbeef"
+
+    res_custom_join = runner.invoke(
+        cli_app,
+        [
+            "join",
+            "test-room",
+            "-model",
+            "llama-3.1-8b",
+            "--node-id",
+            "custom-join-node",
+            "--json",
+        ],
+    )
+    assert res_custom_join.exit_code == 0, res_custom_join.stdout
+    assert start_payloads[-1]["node_id"] == "custom-join-node"
+    assert json.loads(res_custom_join.stdout)["node_id"] == "custom-join-node"
+
+    # 4. Legacy `--mode cli` passes "shardai-cli-node" cleanly into _run_standalone_node.
+    standalone_requests: list[Any] = []
+
+    def capture_standalone(host: str, port: int, request: Any, **kwargs: Any) -> None:
+        standalone_requests.append(request)
+
+    monkeypatch.setattr("shard_engine.cli._run_standalone_node", capture_standalone)
+    res_legacy = runner.invoke(cli_app, ["--mode", "cli", "--ram", "4"])
+    assert res_legacy.exit_code == 0, res_legacy.stdout
+    assert len(standalone_requests) == 1
+    assert standalone_requests[0].node_id == "shardai-cli-node"

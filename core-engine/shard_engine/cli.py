@@ -476,6 +476,7 @@ def _print_node_banner(status_data: dict[str, object], fallback_network: str) ->
 
     typer.echo("\n" + "=" * 68)
     typer.echo(f" ShardAi Gateway Active — {readiness}")
+    typer.echo(f" Node ID      : {status_data.get('node_id') or '<none>'}")
     typer.echo(f" Model        : {status_data.get('model_id')}")
     typer.echo(f" Room         : {status_data.get('room_id')} ({net_status})")
     typer.echo(f" Role / Layers: {role} ({layer_start}..{layer_end}/{total_layers})")
