@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import hashlib
 import ipaddress
 import logging
+import math
 import random
 import re
 from typing import Any
@@ -50,6 +51,29 @@ class AnnounceAssignment:
     observed_ip: str | None = None
     relay_url: str | None = None
     relay_token: str | None = None
+    relay_expires_at: float | None = None
+
+
+def _parse_relay_expires_at(raw_value: Any) -> float | None:
+    """Parse a positive finite Unix epoch timestamp in seconds, or return None."""
+    if isinstance(raw_value, bool) or raw_value is None:
+        return None
+    parsed: float
+    if isinstance(raw_value, (int, float)):
+        parsed = float(raw_value)
+    elif isinstance(raw_value, str):
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return None
+        try:
+            parsed = float(cleaned)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
 
 
 def _normalize_peer(
@@ -468,6 +492,7 @@ class SignalingTrackerClient:
 
         relay_url: str | None = None
         relay_token: str | None = None
+        relay_expires_at: float | None = None
         raw_relay = inner_data.get("relay", response_data.get("relay"))
         if isinstance(raw_relay, dict):
             raw_relay_url = raw_relay.get("url")
@@ -484,6 +509,9 @@ class SignalingTrackerClient:
                         raw_relay_url, allowed_host=tracker_host
                     )
                     relay_token = raw_relay_token.strip()
+                    relay_expires_at = _parse_relay_expires_at(
+                        raw_relay.get("expires_at")
+                    )
                 except ValueError as relay_exc:
                     logger.warning(
                         "Ignoring invalid tracker relay configuration: %s",
@@ -491,6 +519,7 @@ class SignalingTrackerClient:
                     )
                     relay_url = None
                     relay_token = None
+                    relay_expires_at = None
 
         return AnnounceAssignment(
             assigned_start_layer=assigned_start,
@@ -501,6 +530,7 @@ class SignalingTrackerClient:
             observed_ip=observed_ip,
             relay_url=relay_url,
             relay_token=relay_token,
+            relay_expires_at=relay_expires_at,
         )
 
     async def register_node_and_fetch_peers(
