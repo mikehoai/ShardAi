@@ -10,6 +10,7 @@ import json
 import logging
 import socket
 import struct
+import time
 from typing import Any
 
 logger = logging.getLogger("shardai.p2p.mdns")
@@ -18,6 +19,7 @@ MDNS_MULTICAST_GROUP: str = "224.0.0.251"
 SHARDAI_MDNS_PORT: int = 5353
 FALLBACK_LAN_PORT: int = 49535
 PROBE_MAGIC: bytes = b"SHARDAI_MDNS_DISCOVER_V1"
+MAX_MDNS_SCAN_PACKETS: int = 256
 VALID_BEACON_MODALITIES: frozenset[str] = frozenset({"text", "vision", "audio", "multimodal"})
 
 
@@ -231,17 +233,28 @@ class LanMdnsService:
                         except OSError:
                             pass
 
-                while True:
+                deadline = time.monotonic() + max(0.0, timeout_seconds) + 0.1
+                packets_seen = 0
+                while packets_seen < MAX_MDNS_SCAN_PACKETS:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if timeout_seconds > 0:
+                        sock.settimeout(min(timeout_seconds, remaining))
                     try:
                         packet, addr = sock.recvfrom(4096)
-                        data = json.loads(packet.decode("utf-8"))
-                        if isinstance(data, dict) and data.get("type") == "SHARDAI_MDNS_ROOM_V1":
-                            data.setdefault("ip_address", addr[0])
-                            if "modality" in data:
-                                data["modality"] = normalize_beacon_modality(data.get("modality"))
-                            found.append(data)
-                    except (TimeoutError, socket.timeout, OSError, ValueError):
+                    except (TimeoutError, socket.timeout, OSError):
                         break
+                    packets_seen += 1
+                    try:
+                        data = json.loads(packet.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                        continue
+                    if isinstance(data, dict) and data.get("type") == "SHARDAI_MDNS_ROOM_V1":
+                        data.setdefault("ip_address", addr[0])
+                        if "modality" in data:
+                            data["modality"] = normalize_beacon_modality(data.get("modality"))
+                        found.append(data)
             except OSError:
                 pass
             finally:
