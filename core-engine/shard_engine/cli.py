@@ -2512,15 +2512,22 @@ def service(
         exec_path = "/usr/bin/shardai" if platform.system() == "Linux" else sys.executable
 
     unit_path = get_systemd_unit_path(typed_scope)
+
+    def _render_unit_or_fail() -> str:
+        try:
+            return render_systemd_unit(
+                exec_path=exec_path,
+                host=safe_host,
+                port=port,
+                scope=typed_scope,
+                tracker_url=tracker_url,
+                offline=bool(offline),
+            )
+        except ValueError as exc:
+            _fail(str(exc))
+
     if normalized_action == "unit":
-        unit_text = render_systemd_unit(
-            exec_path=exec_path,
-            host=safe_host,
-            port=port,
-            scope=typed_scope,
-            tracker_url=tracker_url,
-            offline=bool(offline),
-        )
+        unit_text = _render_unit_or_fail()
         if json_output:
             _emit_json(
                 {
@@ -2543,14 +2550,7 @@ def service(
         _fail("systemctl was not found in PATH on this Linux host.")
 
     if normalized_action == "install":
-        unit_text = render_systemd_unit(
-            exec_path=exec_path,
-            host=safe_host,
-            port=port,
-            scope=typed_scope,
-            tracker_url=tracker_url,
-            offline=bool(offline),
-        )
+        unit_text = _render_unit_or_fail()
         try:
             unit_path.parent.mkdir(parents=True, exist_ok=True)
             unit_path.write_text(unit_text, encoding="utf-8", newline="\n")
