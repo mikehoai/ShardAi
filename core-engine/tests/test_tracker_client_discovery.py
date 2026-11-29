@@ -1127,3 +1127,99 @@ async def test_refresh_room_coverage_does_not_mutate_when_stopped_mid_fetch_peer
 
     assert runtime.state == NodeState.STOPPED
     assert runtime.peers == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_expires_at", "expected_expires_at"),
+    [
+        (1800000000, 1800000000.0),
+        (1800000000.5, 1800000000.5),
+        ("1800000123.25", 1800000123.25),
+        (None, None),
+        (True, None),
+        (False, None),
+        (0, None),
+        (-10.5, None),
+        ("", None),
+        ("not-a-number", None),
+        ("NaN", None),
+        ("inf", None),
+        ("-inf", None),
+    ],
+)
+async def test_register_node_parses_relay_expires_at_safely(
+    monkeypatch: pytest.MonkeyPatch,
+    raw_expires_at: Any,
+    expected_expires_at: float | None,
+) -> None:
+    """`register_node_with_assignment` validates `relay.expires_at` and resets it on invalid relay."""
+    monkeypatch.delenv("SHARDAI_RELAY_ALLOW_INSECURE_LOCAL", raising=False)
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        relay_payload: dict[str, Any] = {
+            "url": "wss://mock.tracker.local/relay/public",
+            "token": "relay-tok-1",
+        }
+        if raw_expires_at is not None:
+            relay_payload["expires_at"] = raw_expires_at
+        return httpx.Response(
+            status_code=200,
+            json={
+                "assigned_start_layer": 0,
+                "assigned_end_layer": 15,
+                "role": "primary",
+                "peers": [],
+                "relay": relay_payload,
+            },
+        )
+
+    tracker = _make_mock_tracker(_handler)
+    req = StartNodeRequest(
+        node_id="node-expires-test",
+        model_id="meta-llama/Llama-3.1-8B-Instruct",
+        network_mode=NetworkMode.INTERNET,
+        room_id="public",
+        ram_gb=8,
+    )
+    assignment = await tracker.register_node_with_assignment(req)
+    assert assignment.relay_url == "wss://mock.tracker.local/relay/public"
+    assert assignment.relay_token == "relay-tok-1"
+    assert assignment.relay_expires_at == expected_expires_at
+
+
+@pytest.mark.asyncio
+async def test_register_node_resets_relay_expires_at_when_relay_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invalid relay URL or missing token must clear `relay_expires_at` alongside URL/token."""
+    monkeypatch.delenv("SHARDAI_RELAY_ALLOW_INSECURE_LOCAL", raising=False)
+
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=200,
+            json={
+                "assigned_start_layer": 0,
+                "assigned_end_layer": 15,
+                "role": "primary",
+                "peers": [],
+                "relay": {
+                    "url": "wss://evil.example/relay/public",
+                    "token": "relay-tok-1",
+                    "expires_at": 1800000000,
+                },
+            },
+        )
+
+    tracker = _make_mock_tracker(_handler)
+    req = StartNodeRequest(
+        node_id="node-invalid-relay-test",
+        model_id="meta-llama/Llama-3.1-8B-Instruct",
+        network_mode=NetworkMode.INTERNET,
+        room_id="public",
+        ram_gb=8,
+    )
+    assignment = await tracker.register_node_with_assignment(req)
+    assert assignment.relay_url is None
+    assert assignment.relay_token is None
+    assert assignment.relay_expires_at is None

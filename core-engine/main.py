@@ -1261,7 +1261,9 @@ class LocalNodeRuntime:
         try:
             if self.relay_client.is_started:
                 self.relay_client.update_credentials(
-                    assignment.relay_url, assignment.relay_token
+                    assignment.relay_url,
+                    assignment.relay_token,
+                    expires_at=assignment.relay_expires_at,
                 )
             else:
                 await self.relay_client.start(
@@ -1271,6 +1273,7 @@ class LocalNodeRuntime:
                     on_frame=self._handle_relay_frame,
                     allowed_host=allowed_host,
                     on_auth_failure=self._handle_relay_auth_failure,
+                    expires_at=assignment.relay_expires_at,
                 )
         except Exception as exc:
             logger.warning(
