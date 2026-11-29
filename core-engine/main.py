@@ -1535,6 +1535,87 @@ class LocalNodeRuntime:
         """Return the authenticated peer_id from active QUIC or Relay transport context."""
         return current_quic_peer_id.get() or current_relay_source.get()
 
+    def _matching_peers_with_loopback_fallback(
+        self, remote_ip: str
+    ) -> list[PeerNodeInfo]:
+        """Match `self.peers` by normalized IP, with IPv4/IPv6 loopback parity fallback."""
+        matched = self._matching_peers_by_ip(self.peers, remote_ip)
+        if matched:
+            return matched
+        target_addr = _parse_comparable_ip(remote_ip)
+        if target_addr is not None and target_addr.is_loopback:
+            loopback_peers: list[PeerNodeInfo] = []
+            for peer in self.peers:
+                peer_addr = _parse_comparable_ip(peer.ip_address)
+                if peer_addr is not None and peer_addr.is_loopback:
+                    loopback_peers.append(peer)
+            return loopback_peers
+        return []
+
+    def _is_authorized_tcp_peer_ip(self, remote_ip: str | None) -> bool:
+        """Authorize incoming TCP peer IP against `self.peers` only while RUNNING."""
+        if self.state != NodeState.RUNNING:
+            return False
+        if not remote_ip:
+            return False
+        return bool(self._matching_peers_with_loopback_fallback(remote_ip))
+
+    def _resolve_authenticated_sender_peers(self) -> list[PeerNodeInfo] | None:
+        """Resolve candidate sender peers from active transport context, or None if in-process."""
+        auth_peer_id = self._get_authenticated_peer_id()
+        tcp_peer_ip = current_tcp_peer_ip.get()
+        if auth_peer_id is None and tcp_peer_ip is None:
+            return None
+
+        if auth_peer_id is not None:
+            candidates = [p for p in self.peers if p.peer_id == auth_peer_id]
+        else:
+            assert tcp_peer_ip is not None
+            candidates = self._matching_peers_with_loopback_fallback(tcp_peer_ip)
+
+        if not candidates:
+            raise RuntimeError("Rejected frame from unauthorized peer")
+        return candidates
+
+    def _require_head_sender_peer(self, frame_kind: str, request_id: str) -> None:
+        """Require active transport sender to be a registered Head peer (`shard_layer_start == 0`)."""
+        candidates = self._resolve_authenticated_sender_peers()
+        if candidates is None:
+            return
+        if not any(peer.shard_layer_start == 0 for peer in candidates):
+            logger.warning(
+                "Rejecting %s for request %s from non-Head peer.",
+                frame_kind,
+                request_id,
+            )
+            raise RuntimeError(
+                f"Rejected {frame_kind} for request {request_id}: sender is not a Head peer"
+            )
+
+    def _require_tail_sender_peer(self, request_id: str) -> None:
+        """Require active transport sender to be a Tail peer covering the final layer."""
+        candidates = self._resolve_authenticated_sender_peers()
+        if candidates is None:
+            return
+        expected_final_layer: int = (
+            self.model_runner.total_layers - 1
+            if (
+                self.model_runner is not None
+                and getattr(self.model_runner, "total_layers", 0) > 0
+            )
+            else max((p.shard_layer_end for p in self.peers), default=0)
+        )
+        if not any(peer.shard_layer_end >= expected_final_layer for peer in candidates):
+            logger.warning(
+                "Rejecting decoded token for request %s from non-Tail peer (expected final layer %d).",
+                request_id,
+                expected_final_layer,
+            )
+            raise RuntimeError(
+                f"Rejected decoded token for request {request_id}: "
+                f"sender does not cover final layer {expected_final_layer}"
+            )
+
     def _is_authorized_peer_endpoint(
         self,
         ip: str,
@@ -1821,12 +1902,14 @@ class LocalNodeRuntime:
             raise UnknownInferenceRequestError(
                 f"Unknown or inactive proxy request {hb_frame.request_id}"
             )
+        self._require_head_sender_peer("inference heartbeat", hb_frame.request_id)
         self._enqueue_proxy_frame(proxy_queue, hb_frame)
 
     async def handle_incoming_decoded_token(self, token_frame: DecodedTokenFrame) -> None:
         """Callback triggered when a Tail Node or Head Node returns a decoded token."""
         proxy_queue = self.pending_proxy_queues.get(token_frame.request_id)
         if proxy_queue is not None:
+            self._require_head_sender_peer("proxied decoded token", token_frame.request_id)
             self._enqueue_proxy_frame(proxy_queue, token_frame)
             return
 
@@ -1840,6 +1923,8 @@ class LocalNodeRuntime:
             raise UnknownInferenceRequestError(
                 f"Unknown or inactive inference request {token_frame.request_id}"
             )
+
+        self._require_tail_sender_peer(token_frame.request_id)
 
         expected_step: int | None = self.active_request_steps.get(token_frame.request_id)
         if expected_step is not None and token_frame.step_index != expected_step:
@@ -1868,6 +1953,7 @@ class LocalNodeRuntime:
         self, error_frame: InferenceErrorFrame
     ) -> None:
         """Callback triggered on a proxying non-Head node when the Head Node returns an error."""
+        self._require_head_sender_peer("inference error", error_frame.request_id)
         proxy_queue = self.pending_proxy_queues.get(error_frame.request_id)
         if proxy_queue is None:
             logger.debug(
@@ -2903,6 +2989,7 @@ class LocalNodeRuntime:
                     on_inference_request=self.handle_incoming_inference_request,
                     on_inference_error=self.handle_incoming_inference_error,
                     on_inference_heartbeat=self.handle_incoming_inference_heartbeat,
+                    authorize_peer_ip=self._is_authorized_tcp_peer_ip,
                 )
                 self.p2p_bind_host = bind_host
                 actual_port = (

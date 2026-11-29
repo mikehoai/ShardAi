@@ -629,6 +629,14 @@ async def test_three_node_head_middle_tail_propagates_temperature_to_tail_decode
         shard_layer_end=9,
         role=PeerRole.PRIMARY,
     )
+    tail_peer = PeerNodeInfo(
+        peer_id="tail-node",
+        ip_address="127.0.0.1",
+        port=tail_port,
+        shard_layer_start=20,
+        shard_layer_end=31,
+        role=PeerRole.PRIMARY,
+    )
     head.peers = [
         PeerNodeInfo(
             peer_id="middle-node",
@@ -637,18 +645,12 @@ async def test_three_node_head_middle_tail_propagates_temperature_to_tail_decode
             shard_layer_start=10,
             shard_layer_end=19,
             role=PeerRole.PRIMARY,
-        )
+        ),
+        tail_peer,
     ]
     middle.peers = [
         head_peer,
-        PeerNodeInfo(
-            peer_id="tail-node",
-            ip_address="127.0.0.1",
-            port=tail_port,
-            shard_layer_start=20,
-            shard_layer_end=31,
-            role=PeerRole.PRIMARY,
-        ),
+        tail_peer,
     ]
     tail.peers = [head_peer]
 

@@ -36,6 +36,7 @@ ACK_BYTE: bytes = b"\x06"
 NACK_BYTE: bytes = b"\x15"
 DEFAULT_P2P_PORT: int = 49152
 MAX_WIRE_FRAME_BYTES: int = 68 * 1024 * 1024  # 68 MB max wire frame
+MAX_CONCURRENT_INCOMING_TCP_STREAMS: int = 64
 CONGESTION_RTT_THRESHOLD_MS: float = 25.0
 
 current_relay_source: ContextVar[str | None] = ContextVar(
@@ -273,9 +274,26 @@ async def handle_incoming_p2p_stream(
     on_inference_request: Callable[[InferenceRequestFrame], Awaitable[None]] | None = None,
     on_inference_error: Callable[[InferenceErrorFrame], Awaitable[None]] | None = None,
     on_inference_heartbeat: Callable[[InferenceHeartbeatFrame], Awaitable[None]] | None = None,
+    authorize_peer_ip: Callable[[str | None], bool] | None = None,
 ) -> None:
     """Read, validate, deserialize, and process a binary P2P frame before sending ACK/NACK."""
     try:
+        peername = writer.get_extra_info("peername")
+        remote_ip: str | None = (
+            str(peername[0])
+            if isinstance(peername, tuple) and len(peername) >= 1 and peername[0]
+            else None
+        )
+        if authorize_peer_ip is not None and not authorize_peer_ip(remote_ip):
+            logger.warning(
+                "Rejecting incoming P2P TCP stream from unauthorized peer IP %s before reading frame.",
+                remote_ip,
+            )
+            if not writer.is_closing():
+                writer.write(NACK_BYTE)
+                await asyncio.wait_for(writer.drain(), timeout=1.0)
+            return
+
         raw_sock: socket.SocketType | None = writer.get_extra_info("socket")
         if raw_sock is not None:
             raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -293,12 +311,6 @@ async def handle_incoming_p2p_stream(
             timeout=timeout_seconds,
         )
 
-        peername = writer.get_extra_info("peername")
-        remote_ip: str | None = (
-            str(peername[0])
-            if isinstance(peername, tuple) and len(peername) >= 1 and peername[0]
-            else None
-        )
         tcp_token = current_tcp_peer_ip.set(remote_ip)
         try:
             await dispatch_p2p_frame(
@@ -339,6 +351,8 @@ async def receive_activations(
     on_inference_request: Callable[[InferenceRequestFrame], Awaitable[None]] | None = None,
     on_inference_error: Callable[[InferenceErrorFrame], Awaitable[None]] | None = None,
     on_inference_heartbeat: Callable[[InferenceHeartbeatFrame], Awaitable[None]] | None = None,
+    authorize_peer_ip: Callable[[str | None], bool] | None = None,
+    max_concurrent_streams: int = MAX_CONCURRENT_INCOMING_TCP_STREAMS,
 ) -> asyncio.AbstractServer:
     """Start an async TCP server listening for incoming binary activation streams from peers.
 
@@ -350,23 +364,57 @@ async def receive_activations(
         on_inference_request: Async callback invoked when a non-Head peer proxies an inference request.
         on_inference_error: Async callback invoked when a Head Node returns a terminal inference error.
         on_inference_heartbeat: Async callback invoked when a Head Node sends a progress heartbeat.
+        authorize_peer_ip: Optional callback validating remote peer IP before reading frame data.
+        max_concurrent_streams: Maximum concurrent incoming TCP streams guarded by a semaphore.
 
     Returns:
         asyncio.AbstractServer: Running asyncio TCP server instance.
     """
+    if max_concurrent_streams < 1:
+        raise ValueError("max_concurrent_streams must be at least 1")
+
+    semaphore = asyncio.Semaphore(max_concurrent_streams)
 
     async def _client_connected(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        await handle_incoming_p2p_stream(
-            reader=reader,
-            writer=writer,
-            on_activation_frame=on_activation_frame,
-            on_token_frame=on_token_frame,
-            on_inference_request=on_inference_request,
-            on_inference_error=on_inference_error,
-            on_inference_heartbeat=on_inference_heartbeat,
-        )
+        acquired = False
+        try:
+            try:
+                await asyncio.wait_for(semaphore.acquire(), timeout=2.0)
+                acquired = True
+            except (TimeoutError, asyncio.TimeoutError):
+                logger.warning(
+                    "Rejecting incoming P2P TCP stream: max concurrent streams (%d) reached.",
+                    max_concurrent_streams,
+                )
+                try:
+                    if not writer.is_closing():
+                        writer.write(NACK_BYTE)
+                        await asyncio.wait_for(writer.drain(), timeout=1.0)
+                except Exception:
+                    pass
+                return
+
+            await handle_incoming_p2p_stream(
+                reader=reader,
+                writer=writer,
+                on_activation_frame=on_activation_frame,
+                on_token_frame=on_token_frame,
+                on_inference_request=on_inference_request,
+                on_inference_error=on_inference_error,
+                on_inference_heartbeat=on_inference_heartbeat,
+                authorize_peer_ip=authorize_peer_ip,
+            )
+        finally:
+            if acquired:
+                semaphore.release()
+            elif not writer.is_closing():
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=1.0)
+                except Exception:
+                    pass
 
     server = await asyncio.start_server(_client_connected, host=host, port=port)
     logger.info("P2P activation listener started on %s:%d", host, port)

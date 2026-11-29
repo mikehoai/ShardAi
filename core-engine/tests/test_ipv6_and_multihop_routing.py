@@ -652,7 +652,13 @@ async def test_three_node_secondary_head_lan_middle_remote_tail_routes_tokens_to
         tok_frame = deserialize_decoded_token(frame)
         routed_token_targets.append((peer.peer_id, peer.ip_address, peer.port, tok_frame))
         if peer.peer_id == "head-b":
-            await head_b_node.handle_incoming_decoded_token(tok_frame)
+            q_tok = current_quic_peer_id.set("tail-remote")
+            r_tok = current_relay_source.set("tail-remote")
+            try:
+                await head_b_node.handle_incoming_decoded_token(tok_frame)
+            finally:
+                current_relay_source.reset(r_tok)
+                current_quic_peer_id.reset(q_tok)
         return 1.0
 
     monkeypatch.setattr(head_b_node, "send_frame_to_peer", _route_head_b_send)
