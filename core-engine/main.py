@@ -35,6 +35,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 import httpx
+from pydantic import ValidationError
 from starlette.background import BackgroundTask
 from starlette.responses import ContentStream
 from starlette.types import Receive, Scope, Send
@@ -95,6 +96,7 @@ from shard_engine.memory_manager import (
     get_system_memory_info,
 )
 from shard_engine.schemas import (
+    MAX_MODEL_LAYERS,
     CatalogModelItem,
     CatalogModelModality,
     ChatMessage,
@@ -411,18 +413,118 @@ async def _scan_all_lan_beacons(
     return list(merged.values())
 
 
+MAX_LAN_BEACON_RAM_GB: float = 65536.0
+
+
+def _parse_beacon_int(value: Any, *, minimum: int, maximum: int) -> int:
+    """Parse an untrusted beacon field as an integer clamped to `[minimum, maximum]`."""
+    if value is None or isinstance(value, bool):
+        raise TypeError("Beacon integer field must not be None or bool")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Beacon integer field must be finite")
+        parsed = int(value)
+    elif isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Beacon integer field must not be empty")
+        parsed = int(cleaned)
+    elif isinstance(value, int):
+        parsed = value
+    else:
+        parsed = int(value)
+    return max(minimum, min(maximum, parsed))
+
+
+def _safe_beacon_int(
+    value: Any,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    """Parse an untrusted beacon integer field, returning clamped `default` on invalid input."""
+    try:
+        return _parse_beacon_int(value, minimum=minimum, maximum=maximum)
+    except (TypeError, ValueError, OverflowError):
+        return max(minimum, min(maximum, default))
+
+
+def _safe_beacon_float(
+    value: Any,
+    *,
+    default: float = 0.0,
+    minimum: float = 0.0,
+    maximum: float = MAX_LAN_BEACON_RAM_GB,
+) -> float:
+    """Parse an untrusted beacon float as finite and clamped to `[minimum, maximum]`."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(parsed):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _parse_beacon_port(value: Any) -> int:
+    """Validate an untrusted beacon `p2p_port` as a strict integer in `1..65535`."""
+    if isinstance(value, bool):
+        raise ValueError("p2p_port must be an integer, not bool")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError("p2p_port must be a finite integer")
+        port = int(value)
+    elif isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("p2p_port must not be empty")
+        port = int(cleaned)
+    elif isinstance(value, int):
+        port = value
+    else:
+        raise TypeError(f"Unsupported p2p_port type: {type(value).__name__}")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"p2p_port out of range: {port}")
+    return port
+
+
 def _beacon_to_peer(beacon: dict[str, Any], room_id: str, total_layers: int) -> PeerNodeInfo:
     """Convert a LAN beacon dict (UDP or zeroconf) into a routable `PeerNodeInfo`."""
+    raw_node_id = beacon.get("node_id")
+    if not isinstance(raw_node_id, str) or not raw_node_id.strip():
+        raise ValueError("Beacon node_id must be a non-empty string")
+    bounded_total_layers = _safe_beacon_int(
+        total_layers,
+        default=32,
+        minimum=1,
+        maximum=MAX_MODEL_LAYERS,
+    )
+    port = _parse_beacon_port(beacon["p2p_port"]) if "p2p_port" in beacon else 49152
+    shard_start = _safe_beacon_int(
+        beacon.get("shard_layer_start"),
+        default=0,
+        minimum=0,
+        maximum=bounded_total_layers - 1,
+    )
+    shard_end = _safe_beacon_int(
+        beacon.get("shard_layer_end"),
+        default=bounded_total_layers - 1,
+        minimum=shard_start,
+        maximum=bounded_total_layers - 1,
+    )
     raw_role = str(beacon.get("role") or PeerRole.PRIMARY.value).lower()
     return PeerNodeInfo(
-        peer_id=str(beacon.get("node_id")),
+        peer_id=raw_node_id.strip(),
         ip_address=str(beacon.get("ip_address") or "127.0.0.1"),
-        port=int(beacon.get("p2p_port") or 49152),
-        shard_layer_start=int(beacon.get("shard_layer_start") or 0),
-        shard_layer_end=int(beacon.get("shard_layer_end") or (total_layers - 1)),
+        port=port,
+        shard_layer_start=shard_start,
+        shard_layer_end=shard_end,
         role=PeerRole.BACKUP if raw_role == PeerRole.BACKUP.value else PeerRole.PRIMARY,
         available_vram_mb=0,
-        available_ram_gb=coerce_non_negative_float(beacon.get("ram_gb")),
+        available_ram_gb=_safe_beacon_float(beacon.get("ram_gb")),
         room_id=room_id,
     )
 
@@ -441,14 +543,28 @@ def _lan_peers_for_room(
     total_layers: int,
     model_id: str | None = None,
 ) -> list[PeerNodeInfo]:
-    """Filter LAN beacons to peers in `room_id` matching `model_id` (excluding this node)."""
+    """Filter LAN beacons to valid peers in `room_id` matching `model_id` (excluding this node)."""
+    bounded_total_layers = _safe_beacon_int(
+        total_layers,
+        default=32,
+        minimum=1,
+        maximum=MAX_MODEL_LAYERS,
+    )
     peers: list[PeerNodeInfo] = []
     seen: set[str] = set()
     target_room = room_id.strip() or "public"
     target_model = _normalize_model_key(model_id)
     for beacon in beacons:
-        peer_id = str(beacon.get("node_id") or "")
-        beacon_room = str(beacon.get("room_id") or "public").strip() or "public"
+        if not isinstance(beacon, Mapping):
+            continue
+        raw_peer_id = beacon.get("node_id")
+        peer_id = raw_peer_id.strip() if isinstance(raw_peer_id, str) else ""
+        raw_beacon_room = beacon.get("room_id")
+        beacon_room = (
+            raw_beacon_room.strip()
+            if isinstance(raw_beacon_room, str) and raw_beacon_room.strip()
+            else "public"
+        )
         raw_beacon_model = beacon.get("model")
         beacon_model = _normalize_model_key(
             raw_beacon_model if isinstance(raw_beacon_model, str) else None
@@ -466,8 +582,13 @@ def _lan_peers_for_room(
                     continue
             elif beacon_room == "public":
                 continue
+        try:
+            peer = _beacon_to_peer(dict(beacon), target_room, bounded_total_layers)
+        except (ValueError, TypeError, OverflowError, ValidationError) as exc:
+            logger.warning("Skipping malformed LAN beacon %r: %s", peer_id, exc)
+            continue
         seen.add(peer_id)
-        peers.append(_beacon_to_peer(beacon, target_room, total_layers))
+        peers.append(peer)
     return peers
 
 
@@ -3486,14 +3607,37 @@ def _summarize_lan_beacon_group(
 ) -> tuple[str, float, bool, float, int, CatalogModelModality | None]:
     """Aggregate model, RAM, privacy, layer coverage, redundancy, and modality for a beacon list."""
     model = str(beacons[0].get("model") or "meta-llama/Llama-3.1-8B-Instruct")
-    total_ram = round(sum(float(b.get("ram_gb") or 0.0) for b in beacons), 2)
+    total_ram = round(
+        sum(_safe_beacon_float(b.get("ram_gb")) for b in beacons),
+        2,
+    )
     is_private = any(bool(b.get("is_private", False)) for b in beacons)
-    total_layers = max(1, int(beacons[0].get("total_layers") or 32))
+    total_layers = _safe_beacon_int(
+        beacons[0].get("total_layers"),
+        default=32,
+        minimum=1,
+        maximum=MAX_MODEL_LAYERS,
+    )
 
     layer_replication: dict[int, int] = {idx: 0 for idx in range(total_layers)}
     for beacon in beacons:
-        b_start = max(0, int(beacon.get("shard_layer_start") or 0))
-        b_end = min(total_layers - 1, int(beacon.get("shard_layer_end") or (total_layers - 1)))
+        raw_start = beacon.get("shard_layer_start")
+        raw_end = beacon.get("shard_layer_end")
+        try:
+            b_start = (
+                0
+                if raw_start is None
+                else _parse_beacon_int(raw_start, minimum=0, maximum=total_layers - 1)
+            )
+            b_end = (
+                total_layers - 1
+                if raw_end is None
+                else _parse_beacon_int(raw_end, minimum=0, maximum=total_layers - 1)
+            )
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if b_start > b_end:
+            continue
         for layer_idx in range(b_start, b_end + 1):
             layer_replication[layer_idx] = layer_replication.get(layer_idx, 0) + 1
 

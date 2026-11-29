@@ -8,6 +8,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 
+MAX_MODEL_LAYERS: int = 512
+
+
 def coerce_non_negative_float(value: Any) -> float:
     """Convert an external numeric value to a finite non-negative float, defaulting to 0.0."""
     if value is None or isinstance(value, bool):
@@ -259,7 +262,7 @@ class StartNodeRequest(BaseModel):
     total_layers: int = Field(
         default=32,
         ge=1,
-        le=512,
+        le=MAX_MODEL_LAYERS,
         description="Total transformer layers across the distributed model pipeline",
     )
     exact_shard_range: bool = Field(
