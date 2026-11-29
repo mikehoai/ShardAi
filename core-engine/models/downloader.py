@@ -1616,7 +1616,7 @@ class ModelDownloader:
                     "(missing 4-byte GGUF magic header)."
                 )
             os.replace(part_path, target_path)
-        except Exception:
+        except BaseException:
             if part_path.exists():
                 part_path.unlink(missing_ok=True)
             raise
