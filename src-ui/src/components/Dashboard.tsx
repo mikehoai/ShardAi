@@ -108,8 +108,49 @@ export function orderRoomsForSession(
     if (scoreA !== scoreB) {
       return scoreA - scoreB;
     }
-    return a.room_id.localeCompare(b.room_id);
+    const roomCompare = a.room_id.localeCompare(b.room_id);
+    if (roomCompare !== 0) {
+      return roomCompare;
+    }
+    return a.model.localeCompare(b.model);
   });
+}
+
+export function normalizeLobbyModelId(model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed) {
+    return "";
+  }
+  const lowered = trimmed.toLowerCase();
+  if (
+    (lowered.startsWith("https://huggingface.co/") ||
+      lowered.startsWith("http://huggingface.co/")) &&
+    !lowered.includes("/resolve/") &&
+    !lowered.includes("/blob/") &&
+    !lowered.endsWith(".gguf")
+  ) {
+    const afterHost = trimmed.split(/huggingface\.co\//i, 2)[1] ?? "";
+    const parts = afterHost.replace(/^\/+|\/+$/g, "").split("/");
+    if (parts.length >= 2 && parts[0] && parts[1]) {
+      return `${parts[0]}/${parts[1]}`.toLowerCase();
+    }
+  }
+  return lowered;
+}
+
+export function findMatchingLobbyRoom(
+  rooms: readonly RoomLobbyItem[],
+  roomId: string,
+  activeModelId: string
+): RoomLobbyItem | undefined {
+  const targetRoomId = roomId.trim() || "public";
+  const normalizedActiveModel = normalizeLobbyModelId(activeModelId);
+  return rooms.find(
+    (r) =>
+      (r.room_id.trim() || "public") === targetRoomId &&
+      (!normalizedActiveModel ||
+        normalizeLobbyModelId(r.model) === normalizedActiveModel)
+  );
 }
 
 export function formatCompactRoomName(roomId: string): string {
@@ -2702,7 +2743,7 @@ export const Dashboard: React.FC = () => {
                                   .filter((r) => r.network_scope === "lan")
                                   .map((room) => (
                                     <div
-                                      key={room.room_id}
+                                      key={`${room.room_id}::${room.model}`}
                                       style={{
                                         display: "flex",
                                         justifyContent: "space-between",
@@ -2791,7 +2832,7 @@ export const Dashboard: React.FC = () => {
                                   roomRamEstimate !== null &&
                                   room.total_shared_ram_gb >= roomRamEstimate.stableRoomRamGb;
                                 return (
-                                  <tr key={room.room_id}>
+                                  <tr key={`${room.room_id}::${room.model}`}>
                                     <td
                                       data-testid={`room-name-${room.room_id}`}
                                       className="room-name-cell"
@@ -3500,8 +3541,10 @@ export const Dashboard: React.FC = () => {
       </div>
 
       {isSharing && sessionToken && (() => {
-        const matchedLobbyRoom = availableRooms.find(
-          (r) => r.room_id === (roomId.trim() || "public")
+        const matchedLobbyRoom = findMatchingLobbyRoom(
+          availableRooms,
+          roomId,
+          activeModelId
         );
         const resolvedRoomTotalRam =
           roomTotalSharedRamGb > 0

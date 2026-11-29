@@ -49,6 +49,7 @@ from models.downloader import (
     compute_model_fingerprint,
     is_offline_mode,
     is_valid_gguf_file,
+    normalize_hf_repo_id,
     read_hf_config_summary,
     sanitize_catalog_entries,
     sanitize_catalog_entry,
@@ -426,26 +427,47 @@ def _beacon_to_peer(beacon: dict[str, Any], room_id: str, total_layers: int) -> 
     )
 
 
+def _normalize_model_key(model_id: str | None) -> str:
+    """Normalize a model identifier for case-insensitive room and peer matching."""
+    if not isinstance(model_id, str):
+        return ""
+    return normalize_hf_repo_id(model_id).strip().casefold()
+
+
 def _lan_peers_for_room(
     beacons: list[dict[str, Any]],
     room_id: str,
     self_node_id: str | None,
     total_layers: int,
+    model_id: str | None = None,
 ) -> list[PeerNodeInfo]:
-    """Filter LAN beacons to peers in `room_id` (excluding this node)."""
+    """Filter LAN beacons to peers in `room_id` matching `model_id` (excluding this node)."""
     peers: list[PeerNodeInfo] = []
     seen: set[str] = set()
+    target_room = room_id.strip() or "public"
+    target_model = _normalize_model_key(model_id)
     for beacon in beacons:
         peer_id = str(beacon.get("node_id") or "")
+        beacon_room = str(beacon.get("room_id") or "public").strip() or "public"
+        raw_beacon_model = beacon.get("model")
+        beacon_model = _normalize_model_key(
+            raw_beacon_model if isinstance(raw_beacon_model, str) else None
+        )
         if (
             not peer_id
             or peer_id == self_node_id
             or peer_id in seen
-            or str(beacon.get("room_id") or "public") != room_id
+            or beacon_room != target_room
         ):
             continue
+        if target_model:
+            if beacon_model:
+                if beacon_model != target_model:
+                    continue
+            elif beacon_room == "public":
+                continue
         seen.add(peer_id)
-        peers.append(_beacon_to_peer(beacon, room_id, total_layers))
+        peers.append(_beacon_to_peer(beacon, target_room, total_layers))
     return peers
 
 
@@ -2971,7 +2993,8 @@ class LocalNodeRuntime:
                 for room in rooms:
                     if room.room_id == self.room_id and (
                         self.model_id is None
-                        or room.model.strip() == self.model_id.strip()
+                        or _normalize_model_key(room.model)
+                        == _normalize_model_key(self.model_id)
                     ):
                         cloud_coverage = room.coverage_percent
                         cloud_room_total_ram_gb = room.total_shared_ram_gb
@@ -3050,6 +3073,7 @@ class LocalNodeRuntime:
                     room_id=self.room_id or "public",
                     self_node_id=self.node_id,
                     total_layers=self.total_layers,
+                    model_id=self.model_id,
                 )
             )
         except Exception as exc:
@@ -3484,7 +3508,7 @@ def _summarize_lan_beacon_group(
 @app.get("/available-rooms", response_model=list[RoomLobbyItem])
 async def get_available_rooms() -> list[RoomLobbyItem]:
     """Fetch active rooms from Cloudflare Tracker (GET /rooms) merged with LAN mDNS scan."""
-    merged: dict[str, RoomLobbyItem] = {}
+    merged: dict[tuple[str, str], RoomLobbyItem] = {}
 
     # 1. Query Cloudflare Signaling Tracker when enabled (skipped while running offline)
     node_is_offline = (
@@ -3495,7 +3519,11 @@ async def get_available_rooms() -> list[RoomLobbyItem]:
         try:
             cloud_rooms = await runtime.tracker_client.fetch_available_rooms()
             for item in cloud_rooms:
-                merged[item.room_id] = item
+                room_key = (
+                    item.room_id.strip() or "public",
+                    _normalize_model_key(item.model),
+                )
+                merged[room_key] = item
             runtime.last_tracker_reachable = True
         except Exception as exc:
             runtime.last_tracker_reachable = False
@@ -3503,14 +3531,17 @@ async def get_available_rooms() -> list[RoomLobbyItem]:
 
     # 2. Scan local LAN subnet via UDP beacon + zeroconf and aggregate layer coverage/redundancy
     lan_beacons = await _scan_all_lan_beacons(udp_timeout_seconds=0.25)
-    lan_groups: dict[str, list[dict[str, Any]]] = {}
+    lan_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for beacon in lan_beacons:
-        r_id = str(beacon.get("room_id") or "public")
-        lan_groups.setdefault(r_id, []).append(beacon)
+        r_id = str(beacon.get("room_id") or "public").strip() or "public"
+        raw_model = str(beacon.get("model") or "meta-llama/Llama-3.1-8B-Instruct")
+        group_key = (r_id, _normalize_model_key(raw_model))
+        lan_groups.setdefault(group_key, []).append(beacon)
 
-    for r_id, beacons in lan_groups.items():
-        if r_id in merged:
-            existing = merged[r_id]
+    for group_key, beacons in lan_groups.items():
+        r_id, _ = group_key
+        if group_key in merged:
+            existing = merged[group_key]
             lan_only_beacons = [
                 b
                 for b in beacons
@@ -3525,7 +3556,7 @@ async def get_available_rooms() -> list[RoomLobbyItem]:
                 if existing.modality is None:
                     backfilled_modality = _resolve_lan_group_modality(beacons, existing.model)
                     if backfilled_modality is not None:
-                        merged[r_id] = existing.model_copy(
+                        merged[group_key] = existing.model_copy(
                             update={"modality": backfilled_modality}
                         )
                 continue
@@ -3538,8 +3569,8 @@ async def get_available_rooms() -> list[RoomLobbyItem]:
                 lan_only_redundancy,
                 lan_only_modality,
             ) = _summarize_lan_beacon_group(lan_only_beacons)
-            merged[r_id] = RoomLobbyItem(
-                room_id=r_id,
+            merged[group_key] = RoomLobbyItem(
+                room_id=existing.room_id,
                 model=existing.model,
                 modality=existing.modality or lan_only_modality,
                 nodes_online=existing.nodes_online + len(lan_only_beacons),
@@ -3553,7 +3584,7 @@ async def get_available_rooms() -> list[RoomLobbyItem]:
             model, total_ram, is_private, coverage_pct, redundancy, lan_modality = (
                 _summarize_lan_beacon_group(beacons)
             )
-            merged[r_id] = RoomLobbyItem(
+            merged[group_key] = RoomLobbyItem(
                 room_id=r_id,
                 model=model,
                 modality=lan_modality,
@@ -4209,6 +4240,7 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 room_id=request.room_id,
                 self_node_id=request.node_id,
                 total_layers=total_model_layers,
+                model_id=request.model_id,
             )
 
             if discovered_peers:
@@ -4473,6 +4505,7 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 room_id=request.room_id,
                 self_node_id=request.node_id,
                 total_layers=final_total_layers,
+                model_id=request.model_id,
             )
             discovered_peers.extend(p for p in lan_peers if p.peer_id not in known_peer_ids)
 
