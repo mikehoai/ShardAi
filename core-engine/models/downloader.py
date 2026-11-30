@@ -9,7 +9,7 @@ Complies with `.antigravity/rules.md` and `.antigravity/review.md`:
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import hashlib
 import ipaddress
@@ -528,33 +528,81 @@ def resolve_split_gguf_part_paths(model_path: Path) -> tuple[list[Path], bool]:
     return [model_path.parent / part_name for part_name in part_names], True
 
 
-def compute_model_fingerprint(model_path: Path) -> str:
+def compute_model_fingerprint(
+    model_path: Path,
+    approved_roots: Sequence[Path] | None = None,
+) -> str:
     """Compute a fast SHA-256 fingerprint from the first 10 MB + total size of a model artifact."""
+    normalized_roots: tuple[Path, ...] | None = (
+        tuple(root.expanduser().resolve() for root in approved_roots)
+        if approved_roots is not None
+        else None
+    )
+    target_path = model_path
+    if normalized_roots is not None:
+        target_path = model_path.expanduser().resolve()
+        if not any(target_path.is_relative_to(root) for root in normalized_roots):
+            raise PermissionError(
+                "Rejected model path outside approved model directories."
+            )
+
     hasher = hashlib.sha256()
-    if model_path.is_file():
-        part_paths, is_split = resolve_split_gguf_part_paths(model_path)
+    if target_path.is_file():
+        part_paths, is_split = resolve_split_gguf_part_paths(target_path)
         if is_split:
             manifest_entries: list[str] = []
+            resolved_parts: list[Path] = []
             for part_path in part_paths:
-                if part_path.is_file():
-                    manifest_entries.append(f"{part_path.name}:{part_path.stat().st_size}")
+                if normalized_roots is not None:
+                    canonical_part = part_path.resolve()
+                    if not any(
+                        canonical_part.is_relative_to(root) for root in normalized_roots
+                    ):
+                        raise PermissionError(
+                            "Rejected split local model part outside approved model directories."
+                        )
+                    candidate_part = canonical_part
+                else:
+                    candidate_part = part_path
+                resolved_parts.append(candidate_part)
+                if candidate_part.is_file():
+                    manifest_entries.append(
+                        f"{part_path.name}:{candidate_part.stat().st_size}"
+                    )
                 else:
                     manifest_entries.append(f"{part_path.name}:missing")
             manifest = "|".join(manifest_entries)
             hasher.update(f"split_gguf:{manifest}:".encode("utf-8"))
-            if part_paths[0].is_file():
-                _feed_file_prefix(part_paths[0], FINGERPRINT_HEAD_BYTES, hasher.update)
+            if resolved_parts[0].is_file():
+                _feed_file_prefix(
+                    resolved_parts[0], FINGERPRINT_HEAD_BYTES, hasher.update
+                )
             return hasher.hexdigest()
 
-        total_size = model_path.stat().st_size
+        total_size = target_path.stat().st_size
         hasher.update(f"file:{total_size}:".encode("utf-8"))
-        _feed_file_prefix(model_path, FINGERPRINT_HEAD_BYTES, hasher.update)
+        _feed_file_prefix(target_path, FINGERPRINT_HEAD_BYTES, hasher.update)
         return hasher.hexdigest()
 
-    if model_path.is_dir():
-        weight_files = sorted(
-            p for p in model_path.iterdir() if p.is_file() and not p.name.startswith(".")
+    if target_path.is_dir():
+        raw_entries = sorted(
+            p for p in target_path.iterdir() if not p.name.startswith(".")
         )
+        weight_files: list[Path] = []
+        for entry in raw_entries:
+            if normalized_roots is not None:
+                canonical_entry = entry.resolve()
+                if not any(
+                    canonical_entry.is_relative_to(root) for root in normalized_roots
+                ):
+                    raise PermissionError(
+                        "Rejected model directory entry outside approved model directories."
+                    )
+                if canonical_entry.is_file():
+                    weight_files.append(entry)
+            elif entry.is_file():
+                weight_files.append(entry)
+
         manifest = "|".join(f"{p.name}:{p.stat().st_size}" for p in weight_files)
         hasher.update(f"dir:{manifest}:".encode("utf-8"))
         for p in weight_files:
@@ -567,12 +615,23 @@ def compute_model_fingerprint(model_path: Path) -> str:
                 break
         return hasher.hexdigest()
 
-    raise FileNotFoundError(f"Cannot compute model_fingerprint; path not found: {model_path}")
+    raise FileNotFoundError(
+        f"Cannot compute model_fingerprint; path not found: {model_path}"
+    )
 
 
-async def compute_model_fingerprint_async(model_path: Path) -> str:
+async def compute_model_fingerprint_async(
+    model_path: Path,
+    approved_roots: Sequence[Path] | None = None,
+) -> str:
     """Offload `compute_model_fingerprint` to a worker thread to avoid blocking the event loop."""
-    return await asyncio.to_thread(compute_model_fingerprint, model_path)
+    if approved_roots is None:
+        return await asyncio.to_thread(compute_model_fingerprint, model_path)
+    return await asyncio.to_thread(
+        compute_model_fingerprint,
+        model_path,
+        approved_roots=approved_roots,
+    )
 
 
 _SPLIT_GGUF_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})(\.gguf)$", re.IGNORECASE)
@@ -1029,7 +1088,26 @@ class ModelDownloader:
                 f"Local model file '{resolved.name}' is not a valid GGUF binary "
                 "(missing 4-byte GGUF magic header)."
             )
-        return resolved
+
+        part_paths, is_split = resolve_split_gguf_part_paths(resolved)
+        if not is_split:
+            return resolved
+
+        for part_path in part_paths:
+            canonical_part = part_path.resolve()
+            if not any(canonical_part.is_relative_to(root) for root in approved_roots):
+                raise PermissionError(
+                    "Rejected split local model part outside approved model directories."
+                )
+            if not canonical_part.is_file():
+                raise FileNotFoundError(f"Missing split GGUF part: {part_path.name}")
+            if not has_gguf_magic(canonical_part):
+                raise ValueError(
+                    f"Split local model part '{part_path.name}' is not a valid GGUF binary "
+                    "(missing 4-byte GGUF magic header)."
+                )
+
+        return part_paths[0].resolve()
 
     def save_catalog_cache(self, models: list[dict[str, Any]]) -> None:
         """Persist synchronized online model catalog to `~/.shardai/models_cache.json`."""
@@ -1144,12 +1222,14 @@ class ModelDownloader:
             or "\\" in cleaned_id
         ):
             resolved_local = self.resolve_safe_local_model_path(cleaned_id)
+            part_paths, _ = resolve_split_gguf_part_paths(resolved_local)
+            total_size_bytes = sum(p.resolve().stat().st_size for p in part_paths)
             custom_spec = GgufModelSpec(
                 model_id=cleaned_id,
                 hf_repo_id="local",
                 gguf_filename=resolved_local.name,
                 total_layers=32,
-                estimated_total_size_gb=max(1.0, resolved_local.stat().st_size / float(1024**3)),
+                estimated_total_size_gb=max(1.0, total_size_bytes / float(1024**3)),
                 base_overhead_gb=0.6,
             )
             return custom_spec, resolved_local
@@ -2226,7 +2306,8 @@ class ModelDownloader:
                         logger.debug("Ignoring invalid sibling mmproj '%s': %s", best_sibling, exc)
 
             self._resolved_mmproj_paths[cleaned_id] = resolved_local_mmproj
-            size_bytes = local_path.stat().st_size
+            part_paths, _ = resolve_split_gguf_part_paths(local_path)
+            size_bytes = sum(p.resolve().stat().st_size for p in part_paths)
             _emit(
                 DownloadProgressEvent(
                     model_id=model_id,

@@ -4100,6 +4100,11 @@ async def stream_model_download(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=str(perm_exc),
         ) from perm_exc
+    except FileNotFoundError as not_found_exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(not_found_exc),
+        ) from not_found_exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -4616,6 +4621,20 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=str(perm_exc),
             ) from perm_exc
+        except FileNotFoundError as not_found_exc:
+            if request.source_type == ModelSourceType.LOCAL_FILE:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=str(not_found_exc),
+                ) from not_found_exc
+            raise
+        except ValueError as val_exc:
+            if request.source_type == ModelSourceType.LOCAL_FILE:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(val_exc),
+                ) from val_exc
+            raise
         model_fingerprint: str = await asyncio.to_thread(
             compute_model_fingerprint, local_model_path
         )

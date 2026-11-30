@@ -17,7 +17,7 @@ loading unowned layers into RAM or pre-dequantizing full weight matrices:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 import logging
@@ -492,23 +492,48 @@ def _read_single_gguf_part(gguf_path: Path) -> GgufFileIndex:
     )
 
 
-def read_gguf_header_and_tensors(gguf_path: Path) -> GgufFileIndex:
+def read_gguf_header_and_tensors(
+    gguf_path: Path,
+    approved_roots: Sequence[Path] | None = None,
+) -> GgufFileIndex:
     """Parse single-file or multi-part split GGUF v2/v3 headers and tensor tables."""
-    part_paths, is_split = resolve_split_gguf_part_paths(gguf_path)
+    normalized_roots: tuple[Path, ...] | None = (
+        tuple(root.expanduser().resolve() for root in approved_roots)
+        if approved_roots is not None
+        else None
+    )
+    target_gguf = gguf_path
+    if normalized_roots is not None:
+        target_gguf = gguf_path.expanduser().resolve()
+        if not any(target_gguf.is_relative_to(root) for root in normalized_roots):
+            raise PermissionError(
+                "Rejected local model path outside approved model directories."
+            )
+
+    part_paths, is_split = resolve_split_gguf_part_paths(target_gguf)
     if not is_split:
-        return _read_single_gguf_part(gguf_path)
+        return _read_single_gguf_part(target_gguf)
 
+    resolved_parts: list[Path] = []
     for part_path in part_paths:
-        if not part_path.is_file():
+        candidate_part = part_path
+        if normalized_roots is not None:
+            candidate_part = part_path.resolve()
+            if not any(candidate_part.is_relative_to(root) for root in normalized_roots):
+                raise PermissionError(
+                    "Rejected split local model part outside approved model directories."
+                )
+        if not candidate_part.is_file():
             raise FileNotFoundError(f"Missing GGUF split part: {part_path}")
+        resolved_parts.append(candidate_part)
 
-    part1_index = _read_single_gguf_part(part_paths[0])
+    part1_index = _read_single_gguf_part(resolved_parts[0])
     merged_metadata = dict(part1_index.metadata)
     merged_tensors = dict(part1_index.tensors)
     total_file_size = part1_index.file_size
     total_tensor_count = part1_index.tensor_count
 
-    for part_path in part_paths[1:]:
+    for part_path in resolved_parts[1:]:
         part_index = _read_single_gguf_part(part_path)
         for key, value in part_index.metadata.items():
             merged_metadata.setdefault(key, value)
@@ -522,7 +547,7 @@ def read_gguf_header_and_tensors(gguf_path: Path) -> GgufFileIndex:
         total_file_size += part_index.file_size
 
     return GgufFileIndex(
-        path=part_paths[0],
+        path=resolved_parts[0],
         version=part1_index.version,
         alignment=part1_index.alignment,
         tensor_count=total_tensor_count,
@@ -533,14 +558,17 @@ def read_gguf_header_and_tensors(gguf_path: Path) -> GgufFileIndex:
         file_size=total_file_size,
         tokens_value_offset=part1_index.tokens_value_offset,
         vocab_size_from_tokens=part1_index.vocab_size_from_tokens,
-        part_paths=tuple(part_paths),
+        part_paths=tuple(resolved_parts),
     )
 
 
-def can_load_gguf_pytorch_shard(gguf_path: Path) -> bool:
+def can_load_gguf_pytorch_shard(
+    gguf_path: Path,
+    approved_roots: Sequence[Path] | None = None,
+) -> bool:
     """Return True iff `gguf_path` is a valid GGUF v2/v3 with a supported architecture."""
     try:
-        index = read_gguf_header_and_tensors(gguf_path)
+        index = read_gguf_header_and_tensors(gguf_path, approved_roots=approved_roots)
     except Exception:
         return False
     arch = str(index.metadata.get("general.architecture") or "").strip().lower()
@@ -2257,9 +2285,10 @@ def load_gguf_pytorch_shard(
     shard_layer_end: int,
     max_ram_mb: int = 4096,
     device: str | None = None,
+    approved_roots: Sequence[Path] | None = None,
 ) -> LoadedGgufShard:
     """Selectively load ONLY `[shard_layer_start..shard_layer_end]` from a GGUF file into pure PyTorch."""
-    index = read_gguf_header_and_tensors(gguf_path)
+    index = read_gguf_header_and_tensors(gguf_path, approved_roots=approved_roots)
     arch = str(index.metadata.get("general.architecture") or "").strip().lower()
     if arch not in SUPPORTED_GGUF_ARCHITECTURES:
         raise ValueError(f"Unsupported GGUF architecture: '{arch}'")
