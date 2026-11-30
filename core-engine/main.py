@@ -681,6 +681,7 @@ class LocalNodeRuntime:
         self.shard_layer_end: int = 15
         self.total_layers: int = 32
         self.peers: list[PeerNodeInfo] = []
+        self._last_lan_peers: list[PeerNodeInfo] = []
         self.session_token: str | None = None
         self.coverage_percent: float = 0.0
         self.is_swarm_ready: bool = False
@@ -1278,6 +1279,13 @@ class LocalNodeRuntime:
             peer_addr = _parse_comparable_ip(peer.ip_address)
             if peer_addr is not None and peer_addr == target_addr:
                 return peer
+        if target_addr.is_loopback:
+            for peer in self.peers:
+                if peer.port != port:
+                    continue
+                peer_addr = _parse_comparable_ip(peer.ip_address)
+                if peer_addr is not None and peer_addr.is_loopback:
+                    return peer
         return None
 
     async def _send_to_endpoint(
@@ -1427,6 +1435,67 @@ class LocalNodeRuntime:
                 exc,
             )
 
+    def _merge_cloud_and_lan_peers(
+        self,
+        cloud_peers: list[PeerNodeInfo],
+        lan_peers: list[PeerNodeInfo],
+    ) -> list[PeerNodeInfo]:
+        """Prefer valid private/LAN endpoints for same-LAN peers while keeping Cloud metadata."""
+        lan_by_id: dict[str, PeerNodeInfo] = {p.peer_id: p for p in lan_peers}
+        cloud_ids: set[str] = {p.peer_id for p in cloud_peers}
+        public_addr = (
+            _parse_comparable_ip(self.public_ip) if self.public_ip else None
+        )
+
+        merged: list[PeerNodeInfo] = []
+        for cloud_peer in cloud_peers:
+            lan_peer = lan_by_id.get(cloud_peer.peer_id)
+            if lan_peer is not None:
+                lan_addr = _parse_comparable_ip(lan_peer.ip_address)
+                if (
+                    lan_addr is not None
+                    and not lan_addr.is_unspecified
+                    and not lan_addr.is_multicast
+                    and not lan_addr.is_link_local
+                ):
+                    cloud_addr = _parse_comparable_ip(cloud_peer.ip_address)
+                    lan_is_private = bool(
+                        lan_addr.is_loopback
+                        or (lan_addr.is_private and not lan_addr.is_link_local)
+                    )
+                    cloud_is_self_public = bool(
+                        public_addr is not None
+                        and cloud_addr is not None
+                        and cloud_addr == public_addr
+                    )
+                    cloud_is_wan = bool(
+                        cloud_addr is None
+                        or not (
+                            cloud_addr.is_loopback
+                            or cloud_addr.is_private
+                            or cloud_addr.is_link_local
+                        )
+                    )
+                    if lan_is_private or (
+                        (cloud_is_self_public or cloud_is_wan)
+                        and (cloud_addr is None or lan_addr != cloud_addr)
+                    ):
+                        merged.append(
+                            cloud_peer.model_copy(
+                                update={
+                                    "ip_address": lan_peer.ip_address,
+                                    "port": lan_peer.port,
+                                }
+                            )
+                        )
+                        continue
+            merged.append(cloud_peer)
+
+        for lan_peer in lan_by_id.values():
+            if lan_peer.peer_id not in cloud_ids:
+                merged.append(lan_peer)
+        return merged
+
     async def send_with_failover(
         self,
         completed_layer: int,
@@ -1507,7 +1576,10 @@ class LocalNodeRuntime:
             if peer.port != port:
                 continue
             peer_addr = _parse_comparable_ip(peer.ip_address)
-            if peer_addr is not None and peer_addr == target_addr:
+            if peer_addr is not None and (
+                peer_addr == target_addr
+                or (target_addr.is_loopback and peer_addr.is_loopback)
+            ):
                 return True
         return False
 
@@ -1638,8 +1710,8 @@ class LocalNodeRuntime:
             return True
 
         tcp_peer_ip = current_tcp_peer_ip.get()
-        if tcp_peer_ip is not None and not self._matching_peers_by_ip(
-            self.peers, tcp_peer_ip
+        if tcp_peer_ip is not None and not self._matching_peers_with_loopback_fallback(
+            tcp_peer_ip
         ):
             return False
 
@@ -1705,7 +1777,7 @@ class LocalNodeRuntime:
 
         tcp_peer_ip = current_tcp_peer_ip.get()
         if tcp_peer_ip is not None:
-            tcp_sender_peers = self._matching_peers_by_ip(self.peers, tcp_peer_ip)
+            tcp_sender_peers = self._matching_peers_with_loopback_fallback(tcp_peer_ip)
             if not tcp_sender_peers:
                 return False
             if origin_peer is not None:
@@ -3164,7 +3236,9 @@ class LocalNodeRuntime:
         """Periodically re-announce this node via `POST /announce` before the 60s TTL expires."""
         sent, hb_peers = await self._send_tracker_heartbeat(force=force)
         if sent and hb_peers is not None and self.state == NodeState.RUNNING:
-            self.peers = hb_peers
+            self.peers = self._merge_cloud_and_lan_peers(
+                hb_peers, self._last_lan_peers
+            )
             self.recompute_local_coverage()
         return sent
 
@@ -3195,7 +3269,9 @@ class LocalNodeRuntime:
                     return
                 if sent and hb_peers is not None:
                     cloud_peers = hb_peers
-                    self.peers = list(hb_peers)
+                    self.peers = self._merge_cloud_and_lan_peers(
+                        hb_peers, self._last_lan_peers
+                    )
                     self.recompute_local_coverage()
             try:
                 rooms = await self.tracker_client.fetch_available_rooms()
@@ -3287,6 +3363,7 @@ class LocalNodeRuntime:
                     model_id=self.model_id,
                 )
             )
+            self._last_lan_peers = list(lan_peers)
         except Exception as exc:
             logger.debug("Background LAN scan error: %s", exc)
 
@@ -3294,17 +3371,17 @@ class LocalNodeRuntime:
             return
 
         if is_online_effective:
+            effective_lan_peers_for_merge = (
+                lan_peers if lan_peers is not None else self._last_lan_peers
+            )
             if cloud_peers is not None:
-                merged_peers: list[PeerNodeInfo] = list(cloud_peers)
-                if lan_peers:
-                    known_ids = {p.peer_id for p in merged_peers}
-                    merged_peers.extend(
-                        p for p in lan_peers if p.peer_id not in known_ids
-                    )
-                self.peers = merged_peers
+                self.peers = self._merge_cloud_and_lan_peers(
+                    cloud_peers, effective_lan_peers_for_merge
+                )
             elif lan_peers:
-                known_ids = {p.peer_id for p in self.peers}
-                self.peers.extend(p for p in lan_peers if p.peer_id not in known_ids)
+                self.peers = self._merge_cloud_and_lan_peers(
+                    self.peers, lan_peers
+                )
         else:
             effective_lan_peers = lan_peers if lan_peers is not None else []
             self.peers = list(effective_lan_peers)
@@ -4171,6 +4248,7 @@ async def _release_runtime_resources(target_state: NodeState) -> None:
         runtime.public_ip = None
         runtime.upnp_mapped_port = None
         runtime.peers = []
+        runtime._last_lan_peers = []
         runtime.node_id = None
         runtime.model_id = None
         runtime.model_path = None
@@ -4203,6 +4281,7 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
     request.max_ram_mb = effective_ram_gb * 1024
 
     runtime.state = NodeState.STARTING
+    runtime._last_lan_peers = []
     announced_to_tracker: bool = False
     announced_room_key_hash: str | None = hash_room_key(request.room_key)
 
@@ -4731,8 +4810,8 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
         if network_status != NetworkStatus.ONLINE or request.network_mode == NetworkMode.LAN:
             await zeroconf_discovery.start_advertising(lan_beacon)
 
+        lan_peers: list[PeerNodeInfo] = []
         if network_status == NetworkStatus.ONLINE:
-            known_peer_ids: set[str] = {peer.peer_id for peer in discovered_peers}
             lan_peers = _lan_peers_for_room(
                 await _scan_all_lan_beacons(udp_timeout_seconds=0.2),
                 room_id=request.room_id,
@@ -4740,7 +4819,8 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 total_layers=final_total_layers,
                 model_id=request.model_id,
             )
-            discovered_peers.extend(p for p in lan_peers if p.peer_id not in known_peer_ids)
+        elif network_status == NetworkStatus.LAN_ONLY:
+            lan_peers = list(discovered_peers)
 
         # 8. Issue cryptographic Session Token stored strictly in process RAM
         #    (issued in every mode — Online, LAN Only and Offline Solo).
@@ -4772,7 +4852,16 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
         runtime._peer_routes.clear()
         runtime._peer_step_ema_ms.clear()
         runtime._queued_pipeline_requests = 0
-        runtime.public_ip = None
+        runtime.public_ip = (
+            latest_assignment.observed_ip
+            if latest_assignment is not None
+            else None
+        )
+        runtime._last_lan_peers = list(lan_peers)
+        if network_status == NetworkStatus.ONLINE:
+            discovered_peers = runtime._merge_cloud_and_lan_peers(
+                discovered_peers, lan_peers
+            )
         runtime.peers = discovered_peers
         runtime._active_start_request = request.model_copy(update={"room_key": None})
         runtime._active_max_layers_can_hold = max_layers_can_hold
@@ -4782,7 +4871,9 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
         if cloud_online and (time.monotonic() - last_announce_monotonic) >= 15.0:
             sent_hb, hb_peers = await runtime._send_tracker_heartbeat(force=True)
             if sent_hb and hb_peers is not None:
-                runtime.peers = hb_peers
+                runtime.peers = runtime._merge_cloud_and_lan_peers(
+                    hb_peers, runtime._last_lan_peers
+                )
             elif latest_assignment is not None:
                 await runtime._apply_tracker_assignment_network_info(
                     latest_assignment, request.node_id
