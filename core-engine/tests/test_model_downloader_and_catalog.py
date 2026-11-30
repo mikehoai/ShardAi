@@ -1833,3 +1833,296 @@ async def test_multipart_split_gguf_download_online_and_offline(
     assert "cached" not in [e.status for e in offline_regen_events]
     assert offline_regen_events[-1].status == "completed"
     assert all(is_valid_gguf_file(p, min_bytes=len(GGUF_MAGIC)) for p in offline_parts)
+
+
+@pytest.mark.asyncio
+async def test_direct_url_test_tld_bypasses_os_dns_only_with_mock_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`.test` URLs skip `_resolve_hostname_ips` upfront with `_http_transport`, never in production."""
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "false")
+    valid_bytes = _build_synthetic_gguf_bytes(block_count=24, total_size=1_100_000)
+
+    def _forbid_os_dns(host: str, port: int) -> list[str]:
+        raise AssertionError(f"Unexpected OS DNS resolution for {host}:{port}")
+
+    monkeypatch.setattr(downloader_module, "_resolve_hostname_ips", _forbid_os_dns)
+
+    seen_requests: list[tuple[str, str | None]] = []
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((str(request.url), request.extensions.get("sni_hostname")))
+        if str(request.url) == "https://cdn.example.test/models/start.gguf":
+            return httpx.Response(
+                status_code=302,
+                headers={"Location": "/models/final.gguf"},
+            )
+        return httpx.Response(
+            status_code=200,
+            headers={"Content-Length": str(len(valid_bytes))},
+            content=valid_bytes,
+        )
+
+    mock_downloader = _make_downloader(
+        tmp_path / "mock",
+        transport=httpx.MockTransport(_mock_handler),
+    )
+    out_path = await mock_downloader.ensure_model_downloaded(
+        "https://cdn.example.test/models/start.gguf",
+        source_type="direct_url",
+    )
+    assert out_path.is_file()
+    assert has_gguf_magic(out_path)
+    assert seen_requests == [
+        ("https://cdn.example.test/models/start.gguf", None),
+        ("https://cdn.example.test/models/final.gguf", None),
+    ]
+
+    # Without a mock transport, `.test` must still go through `_resolve_hostname_ips`
+    dns_calls: list[tuple[str, int]] = []
+
+    def _rejecting_dns(host: str, port: int) -> list[str]:
+        dns_calls.append((host, port))
+        return ["127.0.0.1"]
+
+    monkeypatch.setattr(downloader_module, "_resolve_hostname_ips", _rejecting_dns)
+    prod_downloader = _make_downloader(tmp_path / "prod", transport=None)
+    with pytest.raises(PermissionError, match="restricted IP"):
+        await prod_downloader.ensure_model_downloaded(
+            "https://cdn.example.test/models/prod.gguf",
+            source_type="direct_url",
+        )
+    assert dns_calls == [("cdn.example.test", 443)]
+
+
+@pytest.mark.asyncio
+async def test_direct_url_pins_validated_ip_against_toctou_dns_rebinding_and_ipv6(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`direct_url` resolves DNS once, pins IPv4/IPv6 with `Host` + `sni_hostname`, and resists rebinding."""
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "false")
+    valid_bytes = _build_synthetic_gguf_bytes(block_count=24, total_size=1_100_000)
+
+    # Verify helper unit behavior for None passthrough, HTTP vs HTTPS, userinfo stripping, and IPv6 [2001:db8::1]
+    assert downloader_module._build_pinned_request_target(
+        "https://cdn.example.test/model.gguf", None
+    ) == ("https://cdn.example.test/model.gguf", {}, {})
+
+    ipv6_url, ipv6_headers, ipv6_ext = downloader_module._build_pinned_request_target(
+        "https://user:secret@models.public.example:8443/models/m.gguf?v=1",
+        "2001:db8::1",
+    )
+    assert ipv6_url == "https://[2001:db8::1]:8443/models/m.gguf?v=1"
+    assert ipv6_headers == {"Host": "models.public.example:8443"}
+    assert ipv6_ext == {"sni_hostname": "models.public.example"}
+
+    http_url, http_headers, http_ext = downloader_module._build_pinned_request_target(
+        "http://models.public.example/models/m.gguf",
+        "93.184.216.34",
+    )
+    assert http_url == "http://93.184.216.34/models/m.gguf"
+    assert http_headers == {"Host": "models.public.example"}
+    assert http_ext == {}
+
+    # DNS rebinding simulation: call 1 returns public IP, call 2 would rebind to loopback 127.0.0.1
+    dns_responses: list[list[str]] = [["93.184.216.34"], ["127.0.0.1"]]
+    dns_calls: list[tuple[str, int]] = []
+
+    def _rebinding_dns(host: str, port: int) -> list[str]:
+        dns_calls.append((host, port))
+        return dns_responses[min(len(dns_calls) - 1, len(dns_responses) - 1)]
+
+    monkeypatch.setattr(downloader_module, "_resolve_hostname_ips", _rebinding_dns)
+
+    captured_requests: list[tuple[str, str | None, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(
+            (
+                str(request.url),
+                request.headers.get("host"),
+                request.extensions.get("sni_hostname"),
+            )
+        )
+        return httpx.Response(
+            status_code=200,
+            headers={"Content-Length": str(len(valid_bytes))},
+            content=valid_bytes,
+        )
+
+    downloader = _make_downloader(tmp_path / "ipv4", transport=httpx.MockTransport(_handler))
+    out_path = await downloader.ensure_model_downloaded(
+        "https://models.public.example:8443/models/rebind-safe.gguf?token=abc",
+        source_type="direct_url",
+    )
+    assert out_path.is_file()
+    assert has_gguf_magic(out_path)
+    assert dns_calls == [("models.public.example", 8443)]
+    assert captured_requests == [
+        (
+            "https://93.184.216.34:8443/models/rebind-safe.gguf?token=abc",
+            "models.public.example:8443",
+            "models.public.example",
+        )
+    ]
+
+    # End-to-end global IPv6 pinning
+    v6_dns_calls: list[tuple[str, int]] = []
+
+    def _ipv6_dns(host: str, port: int) -> list[str]:
+        v6_dns_calls.append((host, port))
+        return ["2606:4700:4700::1111"]
+
+    monkeypatch.setattr(downloader_module, "_resolve_hostname_ips", _ipv6_dns)
+    v6_requests: list[tuple[str, str | None, Any]] = []
+
+    def _v6_handler(request: httpx.Request) -> httpx.Response:
+        v6_requests.append(
+            (
+                str(request.url),
+                request.headers.get("host"),
+                request.extensions.get("sni_hostname"),
+            )
+        )
+        return httpx.Response(
+            status_code=200,
+            headers={"Content-Length": str(len(valid_bytes))},
+            content=valid_bytes,
+        )
+
+    v6_downloader = _make_downloader(tmp_path / "ipv6", transport=httpx.MockTransport(_v6_handler))
+    v6_path = await v6_downloader.ensure_model_downloaded(
+        "https://models.v6.example/models/v6-model.gguf",
+        source_type="direct_url",
+    )
+    assert v6_path.is_file()
+    assert v6_dns_calls == [("models.v6.example", 443)]
+    assert v6_requests == [
+        (
+            "https://[2606:4700:4700::1111]/models/v6-model.gguf",
+            "models.v6.example",
+            "models.v6.example",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_direct_url_redirects_resolve_relative_location_against_logical_url_and_pin_hops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redirect hops resolve relative `Location` via logical URL, pin each hop once, and block private targets."""
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "false")
+    valid_bytes = _build_synthetic_gguf_bytes(block_count=24, total_size=1_100_000)
+
+    # 1. Relative redirect resolves against logical current_url and re-pins next hop once
+    hop_ips = [["93.184.216.34"], ["93.184.216.35"]]
+    dns_calls: list[tuple[str, int]] = []
+
+    def _hop_dns(host: str, port: int) -> list[str]:
+        dns_calls.append((host, port))
+        return hop_ips[len(dns_calls) - 1]
+
+    monkeypatch.setattr(downloader_module, "_resolve_hostname_ips", _hop_dns)
+    seen_hops: list[tuple[str, str | None, Any]] = []
+
+    def _rel_redirect_handler(request: httpx.Request) -> httpx.Response:
+        seen_hops.append(
+            (
+                str(request.url),
+                request.headers.get("host"),
+                request.extensions.get("sni_hostname"),
+            )
+        )
+        if request.url.path == "/v1/start.gguf":
+            return httpx.Response(
+                status_code=302,
+                headers={"Location": "../v2/final.gguf?part=1"},
+            )
+        return httpx.Response(
+            status_code=200,
+            headers={"Content-Length": str(len(valid_bytes))},
+            content=valid_bytes,
+        )
+
+    downloader = _make_downloader(
+        tmp_path / "rel_ok",
+        transport=httpx.MockTransport(_rel_redirect_handler),
+    )
+    out_path = await downloader.ensure_model_downloaded(
+        "https://models.public.example/v1/start.gguf",
+        source_type="direct_url",
+    )
+    assert out_path.is_file()
+    assert has_gguf_magic(out_path)
+    assert dns_calls == [
+        ("models.public.example", 443),
+        ("models.public.example", 443),
+    ]
+    assert seen_hops == [
+        (
+            "https://93.184.216.34/v1/start.gguf",
+            "models.public.example",
+            "models.public.example",
+        ),
+        (
+            "https://93.184.216.35/v2/final.gguf?part=1",
+            "models.public.example",
+            "models.public.example",
+        ),
+    ]
+
+    # 2. Relative redirect where DNS rebinds to 127.0.0.1 on hop 1 must be rejected before connecting
+    rebind_ips = [["93.184.216.34"], ["127.0.0.1"]]
+    rebind_calls: list[tuple[str, int]] = []
+
+    def _rebind_hop_dns(host: str, port: int) -> list[str]:
+        rebind_calls.append((host, port))
+        return rebind_ips[len(rebind_calls) - 1]
+
+    monkeypatch.setattr(downloader_module, "_resolve_hostname_ips", _rebind_hop_dns)
+    rebind_seen_urls: list[str] = []
+
+    def _rebind_redirect_handler(request: httpx.Request) -> httpx.Response:
+        rebind_seen_urls.append(str(request.url))
+        return httpx.Response(status_code=302, headers={"Location": "/internal.gguf"})
+
+    dl_rebind = _make_downloader(
+        tmp_path / "rel_rebind_block",
+        transport=httpx.MockTransport(_rebind_redirect_handler),
+    )
+    with pytest.raises(PermissionError, match="restricted IP"):
+        await dl_rebind.ensure_model_downloaded(
+            "https://models.public.example/start.gguf",
+            source_type="direct_url",
+        )
+    assert rebind_seen_urls == ["https://93.184.216.34/start.gguf"]
+    assert len(rebind_calls) == 2
+
+    # 3. Redirect to literal loopback IP is also rejected before connecting
+    monkeypatch.setattr(
+        downloader_module,
+        "_resolve_hostname_ips",
+        lambda _host, _port: ["93.184.216.34"],
+    )
+    literal_seen_urls: list[str] = []
+
+    def _literal_redirect_handler(request: httpx.Request) -> httpx.Response:
+        literal_seen_urls.append(str(request.url))
+        return httpx.Response(
+            status_code=302,
+            headers={"Location": "http://127.0.0.1:8080/secret.gguf"},
+        )
+
+    dl_literal = _make_downloader(
+        tmp_path / "literal_block",
+        transport=httpx.MockTransport(_literal_redirect_handler),
+    )
+    with pytest.raises(PermissionError, match="non-public"):
+        await dl_literal.ensure_model_downloaded(
+            "https://models.public.example/start.gguf",
+            source_type="direct_url",
+        )
+    assert literal_seen_urls == ["https://93.184.216.34/start.gguf"]

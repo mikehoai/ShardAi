@@ -152,7 +152,11 @@ async def test_direct_url_rejects_public_hostname_resolving_to_private_ip_and_ma
 
     def _redirect_handler(request: httpx.Request) -> httpx.Response:
         seen_urls.append(str(request.url))
-        if str(request.url).startswith("https://models.public.example/"):
+        if (
+            str(request.url).startswith("https://93.184.216.34/")
+            and request.headers.get("host") == "models.public.example"
+            and request.extensions.get("sni_hostname") == "models.public.example"
+        ):
             return httpx.Response(
                 status_code=302,
                 headers={"Location": "http://169.254.169.254/latest/meta-data"},
@@ -168,7 +172,7 @@ async def test_direct_url_rejects_public_hostname_resolving_to_private_ip_and_ma
             "https://models.public.example/start.gguf",
             source_type="direct_url",
         )
-    assert seen_urls == ["https://models.public.example/start.gguf"]
+    assert seen_urls == ["https://93.184.216.34/start.gguf"]
 
 
 @pytest.mark.asyncio
