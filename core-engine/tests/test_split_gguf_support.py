@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 from pathlib import Path
 import struct
 from typing import Any
 
+from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 import torch  # type: ignore[import-not-found]
 from transformers import AutoModelForCausalLM, Qwen2Config  # type: ignore[import-not-found]
 
+import main as main_module
+from main import app, runtime
+import models.downloader as downloader_module
+import models.gguf_shard_loader as gguf_shard_loader_module
 from models.downloader import (
     FINGERPRINT_HEAD_BYTES,
+    GGUF_MAGIC,
+    DownloadProgressEvent,
+    ModelDownloader,
     compute_model_fingerprint,
     resolve_split_gguf_part_paths,
 )
@@ -28,6 +37,7 @@ from models.gguf_shard_loader import (
     read_gguf_header_and_tensors,
 )
 from shard_engine.memory_manager import calculate_max_layers
+from shard_engine.schemas import NodeState
 
 
 def _pack_gguf_str(s: str) -> bytes:
@@ -560,3 +570,310 @@ def test_load_gguf_pytorch_shard_multipart_equivalence(tmp_path: Path) -> None:
     finally:
         split_head.close()
         split_tail.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Split Local GGUF Containment, Normalization & Summed Byte Sizing
+# ---------------------------------------------------------------------------
+
+
+def _make_local_downloader(tmp_path: Path) -> ModelDownloader:
+    return ModelDownloader(
+        cache_dir=tmp_path / "cache_models",
+        models_dir=tmp_path / "models",
+        catalog_cache_path=tmp_path / "models_cache.json",
+    )
+
+
+def _write_gguf_stub(path: Path, size: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = bytearray(GGUF_MAGIC + struct.pack("<IQQ", 3, 0, 0))
+    if size > len(header):
+        header.extend(b"\x00" * (size - len(header)))
+    path.write_bytes(bytes(header[: max(size, len(GGUF_MAGIC))]))
+    return path
+
+
+@pytest.mark.asyncio
+async def test_split_local_gguf_rejects_outside_sibling_symlink_before_stat_or_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sibling split symlinks pointing outside approved roots fail before reading or statting target."""
+    downloader = _make_local_downloader(tmp_path)
+    outside_dir = tmp_path / "outside"
+    outside_target = _write_gguf_stub(outside_dir / "secret-00002-of-00002.gguf", size=2048)
+
+    part1 = _write_gguf_stub(
+        downloader.models_dir / "SplitGuard-00001-of-00002.gguf",
+        size=1024,
+    )
+    part2 = downloader.models_dir / "SplitGuard-00002-of-00002.gguf"
+    part2.symlink_to(outside_target)
+
+    resolved_outside = outside_target.resolve()
+    touched_outside: list[str] = []
+    orig_stat = Path.stat
+    orig_is_file = Path.is_file
+    orig_open = Path.open
+    orig_has_magic = downloader_module.has_gguf_magic
+    orig_read_single = gguf_shard_loader_module._read_single_gguf_part
+
+    def _spy_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == resolved_outside:
+            caller = inspect.stack()[1].filename
+            if not caller.endswith("pathlib.py"):
+                touched_outside.append(f"stat:{caller}")
+        return orig_stat(self, *args, **kwargs)
+
+    def _spy_is_file(self: Path) -> bool:
+        if self == resolved_outside:
+            touched_outside.append("is_file")
+        return orig_is_file(self)
+
+    def _spy_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == resolved_outside:
+            touched_outside.append("open")
+        return orig_open(self, *args, **kwargs)
+
+    def _spy_magic(file_path: Path) -> bool:
+        if file_path == resolved_outside:
+            touched_outside.append("has_gguf_magic")
+        return orig_has_magic(file_path)
+
+    def _spy_read_single(gguf_path: Path) -> Any:
+        if gguf_path == resolved_outside:
+            touched_outside.append("_read_single_gguf_part")
+        return orig_read_single(gguf_path)
+
+    monkeypatch.setattr(Path, "stat", _spy_stat)
+    monkeypatch.setattr(Path, "is_file", _spy_is_file)
+    monkeypatch.setattr(Path, "open", _spy_open)
+    monkeypatch.setattr(downloader_module, "has_gguf_magic", _spy_magic)
+    monkeypatch.setattr(gguf_shard_loader_module, "_read_single_gguf_part", _spy_read_single)
+
+    with pytest.raises(
+        PermissionError,
+        match="Rejected split local model part outside approved model directories",
+    ):
+        downloader.resolve_safe_local_model_path(str(part1))
+
+    events: list[DownloadProgressEvent] = []
+    with pytest.raises(
+        PermissionError,
+        match="Rejected split local model part outside approved model directories",
+    ):
+        await downloader.ensure_model_artifacts_downloaded(
+            str(part1),
+            source_type="local_file",
+            on_event=events.append,
+        )
+    assert events == []
+
+    approved_roots = downloader.get_approved_local_roots()
+    with pytest.raises(
+        PermissionError,
+        match="Rejected split local model part outside approved model directories",
+    ):
+        compute_model_fingerprint(part1, approved_roots=approved_roots)
+
+    with pytest.raises(
+        PermissionError,
+        match="Rejected split local model part outside approved model directories",
+    ):
+        read_gguf_header_and_tensors(part1, approved_roots=approved_roots)
+
+    assert touched_outside == []
+
+
+@pytest.mark.asyncio
+async def test_split_local_gguf_missing_and_corrupt_sibling_parts(tmp_path: Path) -> None:
+    """Missing or corrupt split sibling parts raise FileNotFoundError/ValueError without emitting cached events."""
+    downloader = _make_local_downloader(tmp_path)
+    part1 = _write_gguf_stub(
+        downloader.models_dir / "BrokenSplit-00001-of-00002.gguf",
+        size=1024,
+    )
+    part2 = downloader.models_dir / "BrokenSplit-00002-of-00002.gguf"
+
+    # Missing part 2 -> FileNotFoundError and no cached event
+    events_missing: list[DownloadProgressEvent] = []
+    with pytest.raises(FileNotFoundError, match=r"Missing split GGUF part: .*00002-of-00002\.gguf"):
+        downloader.resolve_safe_local_model_path(str(part1))
+    with pytest.raises(FileNotFoundError, match=r"Missing split GGUF part: .*00002-of-00002\.gguf"):
+        await downloader.ensure_model_artifacts_downloaded(
+            str(part1),
+            source_type="local_file",
+            on_event=events_missing.append,
+        )
+    assert events_missing == []
+
+    # Corrupt part 2 (missing 4-byte GGUF magic) -> ValueError and no cached event
+    part2.write_bytes(b"HTML_ERROR_NOT_GGUF")
+    events_corrupt: list[DownloadProgressEvent] = []
+    with pytest.raises(ValueError, match="missing 4-byte GGUF magic header"):
+        downloader.resolve_safe_local_model_path(str(part1))
+    with pytest.raises(ValueError, match="missing 4-byte GGUF magic header"):
+        await downloader.ensure_model_artifacts_downloaded(
+            str(part1),
+            source_type="local_file",
+            on_event=events_corrupt.append,
+        )
+    assert events_corrupt == []
+
+
+@pytest.mark.asyncio
+async def test_split_local_gguf_normalizes_to_part1_and_sums_all_part_bytes(
+    tmp_path: Path,
+) -> None:
+    """Selecting part 2+ normalizes to part 1 and reports summed byte size across all parts."""
+    downloader = _make_local_downloader(tmp_path)
+    part1 = _write_gguf_stub(
+        downloader.models_dir / "GoodSplit-00001-of-00003.gguf",
+        size=1024,
+    )
+    part2 = _write_gguf_stub(
+        downloader.models_dir / "GoodSplit-00002-of-00003.gguf",
+        size=2048,
+    )
+    part3 = _write_gguf_stub(
+        downloader.models_dir / "GoodSplit-00003-of-00003.gguf",
+        size=4096,
+    )
+    expected_total = part1.stat().st_size + part2.stat().st_size + part3.stat().st_size
+    assert expected_total == 1024 + 2048 + 4096
+
+    # Passing part 2 normalizes cleanly to part 1
+    normalized = downloader.resolve_safe_local_model_path(str(part2))
+    assert normalized == part1.resolve()
+
+    spec, gguf_resolved = downloader.resolve_safe_gguf_path(str(part2))
+    assert gguf_resolved == part1.resolve()
+    assert spec.gguf_filename == part1.name
+
+    events: list[DownloadProgressEvent] = []
+    artifacts = await downloader.ensure_model_artifacts_downloaded(
+        str(part2),
+        source_type="local_file",
+        on_event=events.append,
+    )
+    assert artifacts.model_path == part1.resolve()
+    assert len(events) == 1
+    assert events[0].status == "cached"
+    assert events[0].progress_percent == 100.0
+    assert events[0].downloaded_bytes == expected_total
+    assert events[0].total_bytes == expected_total
+    assert events[0].local_path == str(part1.resolve())
+
+    # Approved-root enforcement in compute_model_fingerprint and read_gguf_header_and_tensors succeeds when inside roots
+    approved_roots = downloader.get_approved_local_roots()
+    assert compute_model_fingerprint(part2, approved_roots=approved_roots) == compute_model_fingerprint(part1)
+
+    valid_split_dir = downloader.models_dir / "valid_split"
+    valid_split_dir.mkdir(parents=True, exist_ok=True)
+    _, valid_parts, _ = _build_tiny_qwen2_single_and_split(valid_split_dir)
+    idx = read_gguf_header_and_tensors(valid_parts[1], approved_roots=approved_roots)
+    assert idx.path == valid_parts[0].resolve()
+    assert idx.part_paths == tuple(p.resolve() for p in valid_parts)
+
+
+def test_split_local_gguf_http_error_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/models/download-stream` and `/start-node` map PermissionError->403, FileNotFoundError->404, ValueError->422."""
+    orig_downloader = runtime.model_downloader
+    orig_state = runtime.state
+    orig_node_id = runtime.node_id
+    orig_peers = list(runtime.peers)
+    orig_session_token = runtime.session_token
+
+    monkeypatch.delenv("SHARDAI_LOCAL_IPC_TOKEN", raising=False)
+    monkeypatch.delenv("SHARDAI_LOCAL_TOKEN", raising=False)
+
+    downloader = _make_local_downloader(tmp_path)
+    outside_target = _write_gguf_stub(tmp_path / "outside" / "leak-00002-of-00002.gguf", size=512)
+    runtime.model_downloader = downloader
+    runtime.state = NodeState.STOPPED
+    runtime.node_id = None
+    runtime.peers = []
+    runtime.session_token = None
+
+    client = TestClient(app)
+    try:
+        # 1. Outside symlink -> 403
+        sym_p1 = _write_gguf_stub(downloader.models_dir / "Sym-00001-of-00002.gguf", size=512)
+        (downloader.models_dir / "Sym-00002-of-00002.gguf").symlink_to(outside_target)
+        assert (
+            client.get(
+                "/models/download-stream",
+                params={"model_id": str(sym_p1), "source_type": "local_file"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/start-node",
+                json={
+                    "node_id": "split-403-node",
+                    "model_id": str(sym_p1),
+                    "source_type": "local_file",
+                    "network_mode": "lan",
+                    "ram_gb": 4,
+                },
+            ).status_code
+            == 403
+        )
+
+        # 2. Missing sibling part -> 404
+        miss_p1 = _write_gguf_stub(downloader.models_dir / "Miss-00001-of-00002.gguf", size=512)
+        assert (
+            client.get(
+                "/models/download-stream",
+                params={"model_id": str(miss_p1), "source_type": "local_file"},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/start-node",
+                json={
+                    "node_id": "split-404-node",
+                    "model_id": str(miss_p1),
+                    "source_type": "local_file",
+                    "network_mode": "lan",
+                    "ram_gb": 4,
+                },
+            ).status_code
+            == 404
+        )
+
+        # 3. Corrupt sibling part -> 422
+        corr_p1 = _write_gguf_stub(downloader.models_dir / "Corr-00001-of-00002.gguf", size=512)
+        (downloader.models_dir / "Corr-00002-of-00002.gguf").write_bytes(b"BAD_MAGIC")
+        assert (
+            client.get(
+                "/models/download-stream",
+                params={"model_id": str(corr_p1), "source_type": "local_file"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/start-node",
+                json={
+                    "node_id": "split-422-node",
+                    "model_id": str(corr_p1),
+                    "source_type": "local_file",
+                    "network_mode": "lan",
+                    "ram_gb": 4,
+                },
+            ).status_code
+            == 422
+        )
+    finally:
+        runtime.model_downloader = orig_downloader
+        runtime.state = orig_state
+        runtime.node_id = orig_node_id
+        runtime.peers = orig_peers
+        runtime.session_token = orig_session_token
