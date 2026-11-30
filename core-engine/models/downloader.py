@@ -24,7 +24,7 @@ import socket
 import sys
 import time
 from typing import Any
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 import httpx
 
@@ -166,6 +166,42 @@ def validate_direct_url_syntax_and_host(url: str) -> tuple[str, int]:
 
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     return host, port
+
+
+def _build_pinned_request_target(
+    url: str,
+    pinned_ip: str | None,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Build a DNS-pinned `(request_url, headers, extensions)` tuple for `httpx.AsyncClient`."""
+    if pinned_ip is None:
+        return url, {}, {}
+
+    parsed = urlparse(url.strip())
+    if not parsed.scheme or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Direct URL must be a valid http:// or https:// URL: '{url}'")
+
+    ip_obj = ipaddress.ip_address(pinned_ip.split("%", 1)[0])
+    pinned_host = f"[{ip_obj}]" if ip_obj.version == 6 else str(ip_obj)
+    pinned_netloc = f"{pinned_host}:{parsed.port}" if parsed.port is not None else pinned_host
+
+    pinned_url = urlunparse(
+        (
+            parsed.scheme,
+            pinned_netloc,
+            parsed.path,
+            parsed.params,
+            parsed.query,
+            parsed.fragment,
+        )
+    )
+
+    host_header = parsed.netloc.rsplit("@", 1)[-1]
+    headers: dict[str, str] = {"Host": host_header}
+    original_host = parsed.hostname.rstrip(".").lower()
+    extensions: dict[str, Any] = (
+        {"sni_hostname": original_host} if parsed.scheme.lower() == "https" else {}
+    )
+    return pinned_url, headers, extensions
 
 
 def has_gguf_magic(file_path: Path) -> bool:
@@ -1375,20 +1411,25 @@ class ModelDownloader:
             raise PermissionError("Rejected direct_url destination outside ~/.shardai/models.")
         return target_path
 
-    async def _validate_direct_url_target(self, url: str) -> None:
-        """Resolve `url` hostname and reject any private, loopback, link-local, or reserved IP."""
+    async def _validate_direct_url_target(self, url: str) -> str | None:
+        """Resolve `url` hostname, reject restricted IPs, and return the pinned IP (or None for `.test` mocks)."""
         host, port = validate_direct_url_syntax_and_host(url)
+        if self._http_transport is not None and host.endswith(".test"):
+            return None
+
+        cleaned_host_ip = host.split("%", 1)[0]
         try:
-            ipaddress.ip_address(host.split("%", 1)[0])
-            return
+            literal_ip = ipaddress.ip_address(cleaned_host_ip)
         except ValueError:
-            pass
+            literal_ip = None
+        if literal_ip is not None:
+            if is_forbidden_ssrf_ip(literal_ip):
+                raise PermissionError(f"Rejected non-public direct_url IP address '{host}'.")
+            return str(literal_ip)
 
         try:
             resolved_ips = await asyncio.to_thread(_resolve_hostname_ips, host, port)
         except OSError as exc:
-            if self._http_transport is not None and host.endswith(".test"):
-                return
             raise PermissionError(
                 f"Could not safely resolve direct_url host '{host}': {exc}"
             ) from exc
@@ -1396,6 +1437,7 @@ class ModelDownloader:
         if not resolved_ips:
             raise PermissionError(f"direct_url host '{host}' did not resolve to any IP address.")
 
+        pinned_ip: str | None = None
         for raw_ip in resolved_ips:
             cleaned_ip = raw_ip.split("%", 1)[0]
             try:
@@ -1408,6 +1450,10 @@ class ModelDownloader:
                 raise PermissionError(
                     f"Rejected direct_url host '{host}' resolving to restricted IP '{cleaned_ip}'."
                 )
+            if pinned_ip is None:
+                pinned_ip = cleaned_ip
+
+        return pinned_ip
 
     def resolve_gguf_in_models_dir(self, repo_id: str, filename: str | None) -> Path:
         """Resolve a safe `.gguf` target inside `~/.shardai/models/` (or `cache_dir` fallback)."""
@@ -1504,7 +1550,7 @@ class ModelDownloader:
     ) -> Path:
         """Stream a `.gguf` file from a validated public HTTP/HTTPS URL into `~/.shardai/models/`."""
         target_path = self.resolve_direct_url_path(url, filename=filename)
-        await self._validate_direct_url_target(url)
+        initial_pinned_ip = await self._validate_direct_url_target(url)
         min_bytes = (
             len(GGUF_MAGIC)
             if (is_offline_mode() and self._http_transport is None)
@@ -1558,10 +1604,19 @@ class ModelDownloader:
                 transport=self._http_transport,
             ) as client:
                 current_url = url.strip()
+                pinned_ip = initial_pinned_ip
                 redirects_followed = 0
                 while True:
-                    await self._validate_direct_url_target(current_url)
-                    async with client.stream("GET", current_url) as response:
+                    request_url, req_headers, req_extensions = _build_pinned_request_target(
+                        current_url,
+                        pinned_ip,
+                    )
+                    async with client.stream(
+                        "GET",
+                        request_url,
+                        headers=req_headers,
+                        extensions=req_extensions,
+                    ) as response:
                         if response.status_code in _REDIRECT_STATUS_CODES:
                             location = response.headers.get("location", "").strip()
                             if not location:
@@ -1574,7 +1629,7 @@ class ModelDownloader:
                                     f"Exceeded maximum direct_url redirects ({MAX_DIRECT_URL_REDIRECTS})."
                                 )
                             next_url = urljoin(current_url, location)
-                            await self._validate_direct_url_target(next_url)
+                            pinned_ip = await self._validate_direct_url_target(next_url)
                             current_url = next_url
                             continue
 
