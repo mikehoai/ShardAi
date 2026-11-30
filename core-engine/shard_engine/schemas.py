@@ -102,6 +102,25 @@ def normalize_model_modality(value: Any) -> CatalogModelModality | None:
     return None
 
 
+MAX_NODE_ID_BYTES: int = 64
+
+
+def validate_node_id(value: Any) -> str:
+    """Validate and trim `node_id`, rejecting control chars, colons, short IDs, and >64 UTF-8 bytes."""
+    if not isinstance(value, str):
+        raise ValueError("node_id must be a string.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("node_id cannot contain ASCII control characters.")
+    cleaned = value.strip()
+    if len(cleaned) < 3:
+        raise ValueError("node_id must be at least 3 non-whitespace characters.")
+    if ":" in cleaned:
+        raise ValueError("node_id cannot contain ':'.")
+    if len(cleaned.encode("utf-8")) > MAX_NODE_ID_BYTES:
+        raise ValueError(f"node_id cannot exceed {MAX_NODE_ID_BYTES} UTF-8 bytes.")
+    return cleaned
+
+
 def validate_room_id(value: Any) -> str:
     """Normalize blank/None `room_id` to `'public'` and reject `:` characters."""
     if value is None:
@@ -117,7 +136,6 @@ def validate_room_id(value: Any) -> str:
 DEFAULT_PLACEHOLDER_NODE_IDS: frozenset[str] = frozenset(
     {"shardai-client-01", "local-node-01", "shardai-cli-node"}
 )
-_MAX_NODE_ID_BYTES: int = 64
 
 
 def disambiguate_default_node_id(
@@ -141,11 +159,11 @@ def disambiguate_default_node_id(
     )
     suffix = (raw_suffix or secrets.token_hex(4))[:8]
     tail = f"-{bound_port}-{suffix}"
-    max_host_len = _MAX_NODE_ID_BYTES - len(cleaned) - 1 - len(tail)
+    max_host_len = MAX_NODE_ID_BYTES - len(cleaned) - 1 - len(tail)
     if max_host_len >= 1:
         truncated_host = host_slug[:max_host_len].rstrip("-") or "h"
         return f"{cleaned}-{truncated_host}{tail}"
-    return f"{cleaned}{tail}"[:_MAX_NODE_ID_BYTES]
+    return f"{cleaned}{tail}"[:MAX_NODE_ID_BYTES]
 
 
 class CatalogModelItem(BaseModel):
@@ -313,6 +331,11 @@ class StartNodeRequest(BaseModel):
             "use_mmap=True so missing weights are paged from SSD (slow, but Solo Mode always runs)"
         ),
     )
+
+    @field_validator("node_id", mode="before")
+    @classmethod
+    def _normalize_node_id(cls, value: Any) -> str:
+        return validate_node_id(value)
 
     @field_validator("room_id", mode="before")
     @classmethod
