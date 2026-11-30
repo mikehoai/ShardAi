@@ -42,6 +42,8 @@ def _reset_runtime_fields() -> None:
     runtime.room_id = None
     runtime.room_key_hash = None
     runtime.peers = []
+    runtime._last_lan_peers = []
+    runtime.public_ip = None
     runtime.network_status = None
     runtime.last_tracker_reachable = None
     runtime.shard_layer_start = 0
