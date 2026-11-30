@@ -4500,6 +4500,15 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                         min(total_model_layers - 1, target_start + max_layers_can_hold - 1),
                     )
             except httpx.HTTPStatusError as http_exc:
+                if http_exc.response.status_code == status.HTTP_400_BAD_REQUEST:
+                    detail = extract_tracker_error_detail(
+                        http_exc.response,
+                        "Tracker rejected node registration payload (HTTP 400).",
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=detail,
+                    ) from http_exc
                 if http_exc.response.status_code == status.HTTP_403_FORBIDDEN:
                     detail = extract_tracker_error_detail(
                         http_exc.response,
@@ -4928,7 +4937,12 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
     except HTTPException as http_err:
         target_state = (
             NodeState.STOPPED
-            if http_err.status_code in (status.HTTP_403_FORBIDDEN, status.HTTP_409_CONFLICT)
+            if http_err.status_code
+            in (
+                status.HTTP_400_BAD_REQUEST,
+                status.HTTP_403_FORBIDDEN,
+                status.HTTP_409_CONFLICT,
+            )
             else NodeState.ERROR
         )
         await _rollback_failed_start(target_state)
@@ -5322,7 +5336,33 @@ async def openai_chat_completions(
             )
         ) as token_stream:
             async for _req_id, _step, _tok_id, token_text, _is_eos in token_stream:
+                if not token_text:
+                    continue
                 collected_tokens.append(token_text)
+    except asyncio.CancelledError:
+        raise
+    except HTTPException as exc:
+        logger.warning(
+            "Non-streaming chat completion aborted with HTTP %d: %s",
+            exc.status_code,
+            exc.detail,
+        )
+        error_type = (
+            "service_unavailable_error"
+            if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+            else ("server_error" if exc.status_code >= 500 else "invalid_request_error")
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "message": str(exc.detail),
+                    "type": error_type,
+                    "param": None,
+                    "code": "pipeline_stream_error",
+                }
+            },
+        )
     except ValueError as exc:
         logger.warning("Non-streaming chat completion rejected multimodal/invalid input: %s", exc)
         return JSONResponse(
@@ -5336,13 +5376,13 @@ async def openai_chat_completions(
                 }
             },
         )
-    except RuntimeError as exc:
+    except (RuntimeError, TimeoutError, OSError) as exc:
         logger.error("Non-streaming chat completion failed: %s", exc)
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
                 "error": {
-                    "message": str(exc),
+                    "message": str(exc) or exc.__class__.__name__,
                     "type": "service_unavailable_error",
                     "param": None,
                     "code": "pipeline_peer_failure",
