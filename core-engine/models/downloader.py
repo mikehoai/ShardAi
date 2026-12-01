@@ -9,7 +9,7 @@ Complies with `.antigravity/rules.md` and `.antigravity/review.md`:
 """
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import ipaddress
@@ -23,17 +23,29 @@ import re
 import socket
 import sys
 import time
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 import httpx
 
 try:
-    from huggingface_hub import HfApi, hf_hub_download, list_repo_files  # type: ignore[import-not-found]
+    from huggingface_hub import (  # type: ignore[import-not-found]
+        HfApi,
+        hf_hub_download,
+        hf_hub_url,
+        list_repo_files,
+    )
+    from huggingface_hub.utils import build_hf_headers  # type: ignore[import-not-found]
 except ImportError:
     HfApi = None
     hf_hub_download = None
+    hf_hub_url = None
     list_repo_files = None
+    build_hf_headers = None
+
+_ORIG_HF_HUB_DOWNLOAD = hf_hub_download
+
+ShardRangeResolver = Callable[[int, float], tuple[int, int] | None]
 
 logger = logging.getLogger("shardai.models.downloader")
 
@@ -226,6 +238,198 @@ def is_valid_gguf_file(file_path: Path, min_bytes: int = MIN_ONLINE_GGUF_BYTES) 
     except OSError:
         return False
     return has_gguf_magic(file_path)
+
+
+_SHARD_MANIFEST_VERSION: int = 1
+_INITIAL_GGUF_HEADER_PROBE_BYTES: int = 16 * 1024 * 1024  # 16 MiB covers 10 MB fingerprint + header
+_INITIAL_SPLIT_HEADER_PROBE_BYTES: int = 2 * 1024 * 1024  # 2 MiB for split parts 2..N
+_MAX_GGUF_HEADER_PROBE_BYTES: int = 128 * 1024 * 1024
+_CONTENT_RANGE_RE: re.Pattern[str] = re.compile(
+    r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$",
+    re.IGNORECASE,
+)
+
+
+def is_partial_gguf_download_enabled() -> bool:
+    """Return True unless `SHARDAI_PARTIAL_GGUF_DOWNLOAD` is explicitly disabled."""
+    return os.getenv("SHARDAI_PARTIAL_GGUF_DOWNLOAD", "true").strip().lower() != "false"
+
+
+def shard_manifest_path(gguf_path: Path) -> Path:
+    """Return the hidden sidecar manifest path tracking downloaded byte ranges of `gguf_path`."""
+    return gguf_path.parent / f".{gguf_path.name}.shard.json"
+
+
+def is_partial_gguf_shard(gguf_path: Path) -> bool:
+    """Return True iff `gguf_path` has a partial-shard sidecar manifest on disk."""
+    try:
+        return shard_manifest_path(gguf_path).is_file()
+    except OSError:
+        return False
+
+
+def is_complete_gguf_file(file_path: Path, min_bytes: int = MIN_ONLINE_GGUF_BYTES) -> bool:
+    """Return True iff `file_path` is a valid GGUF binary with all bytes present (not partial)."""
+    return is_valid_gguf_file(file_path, min_bytes=min_bytes) and not is_partial_gguf_shard(
+        file_path
+    )
+
+
+def merge_byte_intervals(
+    intervals: Sequence[tuple[int, int]],
+    *,
+    upper_bound: int | None = None,
+    gap: int = 0,
+) -> list[tuple[int, int]]:
+    """Sort, clamp, and merge overlapping or adjacent `[start, end)` byte intervals."""
+    normalized: list[tuple[int, int]] = []
+    for raw_start, raw_end in intervals:
+        s = max(0, int(raw_start))
+        e = max(s, int(raw_end))
+        if upper_bound is not None:
+            s = min(s, int(upper_bound))
+            e = min(e, int(upper_bound))
+        if e > s:
+            normalized.append((s, e))
+    if not normalized:
+        return []
+    normalized.sort(key=lambda pair: (pair[0], pair[1]))
+    safe_gap = max(0, int(gap))
+    merged: list[tuple[int, int]] = [normalized[0]]
+    for s, e in normalized[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e + safe_gap:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def missing_byte_intervals(
+    required: Sequence[tuple[int, int]],
+    present: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return sorted disjoint `[start, end)` intervals in `required` not covered by `present`."""
+    req = merge_byte_intervals(required)
+    have = merge_byte_intervals(present)
+    if not req:
+        return []
+    if not have:
+        return req
+
+    missing: list[tuple[int, int]] = []
+    have_idx = 0
+    have_len = len(have)
+    for r_start, r_end in req:
+        while have_idx < have_len and have[have_idx][1] <= r_start:
+            have_idx += 1
+        cursor = r_start
+        scan = have_idx
+        while scan < have_len and have[scan][0] < r_end:
+            h_start, h_end = have[scan]
+            if h_start > cursor:
+                missing.append((cursor, min(r_end, h_start)))
+            cursor = max(cursor, h_end)
+            if cursor >= r_end:
+                break
+            scan += 1
+        if cursor < r_end:
+            missing.append((cursor, r_end))
+    return missing
+
+
+def sum_byte_intervals(intervals: Sequence[tuple[int, int]]) -> int:
+    """Return total byte length across `[start, end)` intervals."""
+    return sum(max(0, int(e) - int(s)) for s, e in intervals)
+
+
+def _load_shard_manifest(
+    gguf_path: Path,
+) -> tuple[int, str | None, list[tuple[int, int]]] | None:
+    """Load `(total_size, etag, intervals)` from `.{name}.shard.json`, or `None` if invalid."""
+    m_path = shard_manifest_path(gguf_path)
+    if not m_path.is_file():
+        return None
+    try:
+        raw = json.loads(m_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("version") != _SHARD_MANIFEST_VERSION:
+            return None
+        total_size = int(raw.get("total_size", 0))
+        if total_size <= 0:
+            return None
+        raw_etag = raw.get("etag")
+        etag = raw_etag.strip() if isinstance(raw_etag, str) and raw_etag.strip() else None
+        raw_intervals = raw.get("intervals", [])
+        if not isinstance(raw_intervals, list):
+            return None
+        pairs: list[tuple[int, int]] = []
+        for item in raw_intervals:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                pairs.append((int(item[0]), int(item[1])))
+        merged = merge_byte_intervals(pairs, upper_bound=total_size, gap=0)
+        return total_size, etag, merged
+    except Exception:
+        return None
+
+
+def _save_shard_manifest(
+    gguf_path: Path,
+    *,
+    total_size: int,
+    etag: str | None,
+    intervals: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Persist updated shard intervals or remove the manifest once `[0, total_size)` is complete."""
+    merged = merge_byte_intervals(intervals, upper_bound=total_size, gap=0)
+    m_path = shard_manifest_path(gguf_path)
+    if total_size > 0 and merged == [(0, total_size)]:
+        m_path.unlink(missing_ok=True)
+        return merged
+
+    m_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = m_path.with_suffix(m_path.suffix + ".tmp")
+    payload = {
+        "version": _SHARD_MANIFEST_VERSION,
+        "total_size": int(total_size),
+        "etag": etag,
+        "intervals": [[s, e] for s, e in merged],
+    }
+    tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp_path, m_path)
+    return merged
+
+
+def _parse_content_range(header_val: str | None) -> tuple[int, int, int | None] | None:
+    """Parse HTTP `Content-Range: bytes start-end/total` into `(start, end, total)`."""
+    if not header_val:
+        return None
+    match = _CONTENT_RANGE_RE.match(header_val.strip())
+    if match is None:
+        return None
+    start_s, end_s, total_s = match.groups()
+    start = int(start_s)
+    end = int(end_s)
+    total = None if total_s == "*" else int(total_s)
+    if start < 0 or end < start:
+        return None
+    if total is not None and (total <= 0 or end >= total):
+        return None
+    return start, end, total
+
+
+class _RemoteArtifactChangedError(RuntimeError):
+    """Raised when upstream ETag/size changed between partial HTTP Range sessions."""
+
+
+@dataclass(frozen=True, slots=True)
+class _RangeFetchOutcome:
+    """Result of a single HTTP `Range` request against a GGUF artifact URL."""
+
+    supported: bool
+    start: int = 0
+    end_exclusive: int = 0
+    total_size: int = 0
+    etag: str | None = None
 
 
 def parse_estimated_ram_gb(value: Any, default: float = 5.0) -> float:
@@ -1259,7 +1463,7 @@ class ModelDownloader:
         """Check whether a real `.gguf` (>= 1 MB or offline stub) with `GGUF` magic exists locally."""
         _, target_path = self.resolve_safe_gguf_path(model_id)
         min_bytes = len(GGUF_MAGIC) if is_offline_mode() else MIN_ONLINE_GGUF_BYTES
-        return is_valid_gguf_file(target_path, min_bytes=min_bytes), target_path
+        return is_complete_gguf_file(target_path, min_bytes=min_bytes), target_path
 
     def _find_cached_pytorch_shard_files(
         self,
@@ -1622,11 +1826,566 @@ class ModelDownloader:
         )
         return target_path
 
+    async def _stream_http_range_into_file(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        logical_url: str,
+        base_headers: Mapping[str, str] | None,
+        range_start: int,
+        range_end_inclusive: int,
+        handle: BinaryIO,
+        artifact_name: str,
+        expected_etag: str | None = None,
+        verify_magic_at_zero: bool = False,
+        on_chunk_bytes: Callable[[int], None] | None = None,
+        redirect_cache: dict[str, tuple[str, str | None, dict[str, str]]] | None = None,
+    ) -> _RangeFetchOutcome:
+        """Fetch an inclusive byte range `[range_start..range_end_inclusive]` with SSRF pinning."""
+        if range_end_inclusive < range_start or range_start < 0:
+            raise ValueError(
+                f"Invalid HTTP Range [{range_start}..{range_end_inclusive}] for '{artifact_name}'."
+            )
+
+        origin_host = (urlparse(logical_url.strip()).hostname or "").rstrip(".").lower()
+        use_cached_hop = redirect_cache is not None and logical_url in redirect_cache
+
+        for _retry_stale_redirect in range(2):
+            if use_cached_hop and redirect_cache is not None and logical_url in redirect_cache:
+                current_url, pinned_ip, hop_base_headers = redirect_cache[logical_url]
+            else:
+                current_url = logical_url.strip()
+                pinned_ip = await self._validate_direct_url_target(current_url)
+                hop_base_headers = dict(base_headers) if base_headers else {}
+
+            redirects_followed = 0
+            stale_cached_auth = False
+
+            while True:
+                request_url, pinned_headers, req_extensions = _build_pinned_request_target(
+                    current_url,
+                    pinned_ip,
+                )
+                req_headers: dict[str, str] = {
+                    **hop_base_headers,
+                    **pinned_headers,
+                    "Range": f"bytes={range_start}-{range_end_inclusive}",
+                }
+                async with client.stream(
+                    "GET",
+                    request_url,
+                    headers=req_headers,
+                    extensions=req_extensions,
+                ) as response:
+                    if response.status_code in _REDIRECT_STATUS_CODES:
+                        location = response.headers.get("location", "").strip()
+                        if not location:
+                            raise ValueError(
+                                f"Redirect response (HTTP {response.status_code}) missing Location header."
+                            )
+                        redirects_followed += 1
+                        if redirects_followed > MAX_DIRECT_URL_REDIRECTS:
+                            raise PermissionError(
+                                f"Exceeded maximum direct_url redirects ({MAX_DIRECT_URL_REDIRECTS})."
+                            )
+                        next_url = urljoin(current_url, location)
+                        pinned_ip = await self._validate_direct_url_target(next_url)
+                        next_host = (urlparse(next_url).hostname or "").rstrip(".").lower()
+                        if next_host != origin_host:
+                            hop_base_headers = {
+                                k: v
+                                for k, v in hop_base_headers.items()
+                                if k.lower() != "authorization"
+                            }
+                        current_url = next_url
+                        continue
+
+                    if (
+                        use_cached_hop
+                        and response.status_code in (401, 403)
+                        and redirect_cache is not None
+                    ):
+                        redirect_cache.pop(logical_url, None)
+                        use_cached_hop = False
+                        stale_cached_auth = True
+                        break
+
+                    if response.status_code == 200:
+                        await response.aclose()
+                        return _RangeFetchOutcome(supported=False)
+
+                    if response.status_code != 206:
+                        response.raise_for_status()
+                        await response.aclose()
+                        return _RangeFetchOutcome(supported=False)
+
+                    parsed_cr = _parse_content_range(response.headers.get("content-range"))
+                    if (
+                        parsed_cr is None
+                        or parsed_cr[0] != range_start
+                        or parsed_cr[2] is None
+                    ):
+                        await response.aclose()
+                        return _RangeFetchOutcome(supported=False)
+
+                    resp_start, resp_end, resp_total = parsed_cr[0], parsed_cr[1], parsed_cr[2]
+                    raw_etag = response.headers.get("etag")
+                    resp_etag = raw_etag.strip() if isinstance(raw_etag, str) and raw_etag.strip() else None
+                    if (
+                        expected_etag is not None
+                        and resp_etag is not None
+                        and resp_etag != expected_etag
+                    ):
+                        await response.aclose()
+                        raise _RemoteArtifactChangedError(
+                            f"Remote ETag changed for '{artifact_name}' ({expected_etag} -> {resp_etag})."
+                        )
+
+                    if redirect_cache is not None:
+                        redirect_cache[logical_url] = (
+                            current_url,
+                            pinned_ip,
+                            dict(hop_base_headers),
+                        )
+
+                    expected_len = resp_end - resp_start + 1
+                    received = 0
+                    magic_buf = bytearray()
+                    magic_checked = not verify_magic_at_zero
+                    invalid_magic = False
+
+                    handle.seek(resp_start)
+                    async for chunk in response.aiter_bytes():
+                        if not chunk:
+                            continue
+                        if not magic_checked:
+                            needed = len(GGUF_MAGIC) - len(magic_buf)
+                            magic_buf.extend(chunk[:needed])
+                            if bytes(magic_buf) != GGUF_MAGIC[: len(magic_buf)]:
+                                invalid_magic = True
+                                break
+                            if len(magic_buf) == len(GGUF_MAGIC):
+                                magic_checked = True
+                        remaining = expected_len - received
+                        if remaining <= 0:
+                            break
+                        slice_bytes = chunk if len(chunk) <= remaining else chunk[:remaining]
+                        handle.write(slice_bytes)
+                        received += len(slice_bytes)
+                        if on_chunk_bytes is not None:
+                            on_chunk_bytes(len(slice_bytes))
+
+                    if invalid_magic or (verify_magic_at_zero and not magic_checked):
+                        await response.aclose()
+                        raise ValueError(
+                            f"Downloaded file '{artifact_name}' is not a valid GGUF binary "
+                            "(missing 4-byte GGUF magic header)."
+                        )
+                    if received != expected_len:
+                        raise RuntimeError(
+                            f"Incomplete GGUF range download for '{artifact_name}': "
+                            f"received {received} of {expected_len} bytes."
+                        )
+                    handle.flush()
+                    return _RangeFetchOutcome(
+                        supported=True,
+                        start=resp_start,
+                        end_exclusive=resp_end + 1,
+                        total_size=resp_total,
+                        etag=resp_etag,
+                    )
+
+            if not stale_cached_auth:
+                break
+
+        return _RangeFetchOutcome(supported=False)
+
+    async def _ensure_gguf_shard_via_http_range(
+        self,
+        *,
+        model_id: str,
+        part_urls: Sequence[str],
+        part_paths: Sequence[Path],
+        base_headers: Mapping[str, str] | None,
+        min_bytes: int,
+        shard_layer_start: int | None,
+        shard_layer_end: int | None,
+        shard_range_resolver: ShardRangeResolver | None,
+        _emit: Callable[[DownloadProgressEvent], None],
+        emit_terminal_completed: bool = True,
+        _allow_stale_reset: bool = True,
+    ) -> tuple[str, int, str] | None:
+        """Download only the required GGUF header + assigned layer byte intervals via HTTP `Range`.
+
+        Returns `(status, total_required_bytes, shard_desc)` when the GGUF artifact (partial shard
+        or gap-filled full model) is ready on disk, or `None` if the upstream server does not
+        support `206 Partial Content` so the caller can seamlessly fall back to full downloading.
+        """
+        if not is_partial_gguf_download_enabled() or not part_urls or len(part_urls) != len(part_paths):
+            return None
+
+        from models.gguf_shard_loader import (
+            SUPPORTED_GGUF_ARCHITECTURES,
+            _read_single_gguf_part,
+            compute_gguf_shard_byte_ranges,
+            read_gguf_header_and_tensors,
+        )
+        from models.gguf_reader import read_gguf_total_layers
+
+        present_intervals: dict[Path, list[tuple[int, int]]] = {}
+        part_etags: dict[Path, str | None] = {}
+        part_total_sizes: dict[Path, int] = {}
+        freshly_created_parts: list[Path] = []
+        redirect_cache: dict[str, tuple[str, str | None, dict[str, str]]] = {}
+
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=httpx.Timeout(timeout=None, connect=15.0, read=60.0),
+                transport=self._http_transport,
+            ) as client:
+                # 1. Ensure GGUF header + tensor table exists on disk for every part
+                for idx_p, (p_url, p_path) in enumerate(zip(part_urls, part_paths, strict=True)):
+                    if is_complete_gguf_file(p_path, min_bytes=min_bytes):
+                        p_size = p_path.stat().st_size
+                        present_intervals[p_path] = [(0, p_size)]
+                        part_etags[p_path] = None
+                        part_total_sizes[p_path] = p_size
+                        continue
+
+                    if is_partial_gguf_shard(p_path) and is_valid_gguf_file(p_path, min_bytes=24):
+                        manifest = _load_shard_manifest(p_path)
+                        if manifest is not None and p_path.stat().st_size == manifest[0]:
+                            try:
+                                await asyncio.to_thread(_read_single_gguf_part, p_path)
+                                present_intervals[p_path] = manifest[2]
+                                part_etags[p_path] = manifest[1]
+                                part_total_sizes[p_path] = manifest[0]
+                                continue
+                            except Exception:
+                                pass
+                        p_path.unlink(missing_ok=True)
+                        shard_manifest_path(p_path).unlink(missing_ok=True)
+                    elif p_path.is_file():
+                        p_path.unlink(missing_ok=True)
+                        shard_manifest_path(p_path).unlink(missing_ok=True)
+
+                    p_path.parent.mkdir(parents=True, exist_ok=True)
+                    probe_tmp = p_path.with_suffix(p_path.suffix + ".hdr.part")
+                    probe_tmp.unlink(missing_ok=True)
+                    probe_len = (
+                        _INITIAL_GGUF_HEADER_PROBE_BYTES
+                        if idx_p == 0
+                        else _INITIAL_SPLIT_HEADER_PROBE_BYTES
+                    )
+
+                    try:
+                        with probe_tmp.open("w+b") as hdr_handle:
+                            first_out = await self._stream_http_range_into_file(
+                                client,
+                                logical_url=p_url,
+                                base_headers=base_headers,
+                                range_start=0,
+                                range_end_inclusive=probe_len - 1,
+                                handle=hdr_handle,
+                                artifact_name=p_path.name,
+                                verify_magic_at_zero=True,
+                                redirect_cache=redirect_cache,
+                            )
+                            if not first_out.supported:
+                                hdr_handle.close()
+                                probe_tmp.unlink(missing_ok=True)
+                                for created in freshly_created_parts:
+                                    created.unlink(missing_ok=True)
+                                    shard_manifest_path(created).unlink(missing_ok=True)
+                                return None
+
+                            remote_total = first_out.total_size
+                            received_end = first_out.end_exclusive
+                            remote_etag = first_out.etag
+
+                            while True:
+                                try:
+                                    part_hdr = await asyncio.to_thread(
+                                        _read_single_gguf_part,
+                                        probe_tmp,
+                                        logical_file_size=remote_total,
+                                        header_bytes_limit=received_end,
+                                    )
+                                    break
+                                except EOFError:
+                                    if (
+                                        received_end >= remote_total
+                                        or received_end >= _MAX_GGUF_HEADER_PROBE_BYTES
+                                    ):
+                                        raise
+                                    next_target = min(
+                                        remote_total,
+                                        max(received_end * 2, received_end + 4 * 1024 * 1024),
+                                    )
+                                    grow_out = await self._stream_http_range_into_file(
+                                        client,
+                                        logical_url=p_url,
+                                        base_headers=base_headers,
+                                        range_start=received_end,
+                                        range_end_inclusive=next_target - 1,
+                                        handle=hdr_handle,
+                                        artifact_name=p_path.name,
+                                        expected_etag=remote_etag,
+                                        redirect_cache=redirect_cache,
+                                    )
+                                    if not grow_out.supported:
+                                        raise RuntimeError(
+                                            f"Upstream dropped HTTP Range support while reading '{p_path.name}' header."
+                                        )
+                                    received_end = grow_out.end_exclusive
+
+                            min_required_prefix = min(
+                                remote_total,
+                                max(
+                                    FINGERPRINT_HEAD_BYTES if idx_p == 0 else 4096,
+                                    part_hdr.data_offset,
+                                ),
+                            )
+                            if received_end < min_required_prefix:
+                                tail_hdr_out = await self._stream_http_range_into_file(
+                                    client,
+                                    logical_url=p_url,
+                                    base_headers=base_headers,
+                                    range_start=received_end,
+                                    range_end_inclusive=min_required_prefix - 1,
+                                    handle=hdr_handle,
+                                    artifact_name=p_path.name,
+                                    expected_etag=remote_etag,
+                                    redirect_cache=redirect_cache,
+                                )
+                                if tail_hdr_out.supported:
+                                    received_end = tail_hdr_out.end_exclusive
+
+                            if received_end < remote_total:
+                                hdr_handle.truncate(remote_total)
+
+                        if received_end >= remote_total:
+                            shard_manifest_path(p_path).unlink(missing_ok=True)
+                            os.replace(probe_tmp, p_path)
+                            present_intervals[p_path] = [(0, remote_total)]
+                        else:
+                            saved_intervals = _save_shard_manifest(
+                                p_path,
+                                total_size=remote_total,
+                                etag=remote_etag,
+                                intervals=[(0, received_end)],
+                            )
+                            os.replace(probe_tmp, p_path)
+                            present_intervals[p_path] = saved_intervals
+
+                        part_etags[p_path] = remote_etag
+                        part_total_sizes[p_path] = remote_total
+                        freshly_created_parts.append(p_path)
+                    except BaseException:
+                        probe_tmp.unlink(missing_ok=True)
+                        raise
+
+                # 2. Compute exact required byte intervals for the assigned shard layer range
+                full_index = await asyncio.to_thread(read_gguf_header_and_tensors, part_paths[0])
+                arch = str(full_index.metadata.get("general.architecture") or "").strip().lower()
+                total_logical_bytes = sum(part_total_sizes[p] for p in part_paths)
+                actual_size_gb = total_logical_bytes / float(1024**3)
+
+                resolved_bounds: tuple[int, int] | None = None
+                if arch in SUPPORTED_GGUF_ARCHITECTURES:
+                    if shard_range_resolver is not None:
+                        hdr_layers = (
+                            await asyncio.to_thread(read_gguf_total_layers, part_paths[0])
+                        ) or 32
+                        resolved_bounds = shard_range_resolver(hdr_layers, actual_size_gb)
+                    elif shard_layer_start is not None and shard_layer_end is not None:
+                        resolved_bounds = (int(shard_layer_start), int(shard_layer_end))
+
+                label_layers: tuple[int, int] | None = None
+                if resolved_bounds is not None:
+                    try:
+                        required_by_part, actual_layers, is_full_model = await asyncio.to_thread(
+                            compute_gguf_shard_byte_ranges,
+                            full_index,
+                            resolved_bounds[0],
+                            resolved_bounds[1],
+                            min_prefix_bytes=FINGERPRINT_HEAD_BYTES,
+                        )
+                        if not is_full_model:
+                            c_start = max(0, min(resolved_bounds[0], actual_layers - 1))
+                            c_end = max(c_start, min(resolved_bounds[1], actual_layers - 1))
+                            label_layers = (c_start, c_end)
+                    except Exception as shard_calc_exc:
+                        logger.debug(
+                            "Falling back to full GGUF byte range for '%s' (%s)",
+                            part_paths[0].name,
+                            shard_calc_exc,
+                        )
+                        required_by_part = {
+                            p: ([(0, part_total_sizes[p])] if part_total_sizes[p] > 0 else [])
+                            for p in part_paths
+                        }
+                else:
+                    required_by_part = {
+                        p: ([(0, part_total_sizes[p])] if part_total_sizes[p] > 0 else [])
+                        for p in part_paths
+                    }
+
+                missing_by_part: dict[Path, list[tuple[int, int]]] = {
+                    p: missing_byte_intervals(required_by_part.get(p, []), present_intervals[p])
+                    for p in part_paths
+                }
+                total_required_bytes = sum(
+                    sum_byte_intervals(required_by_part.get(p, [])) for p in part_paths
+                )
+                total_missing_bytes = sum(
+                    sum_byte_intervals(missing_by_part[p]) for p in part_paths
+                )
+
+                shard_desc = (
+                    f" [layers {label_layers[0]}..{label_layers[1]}]"
+                    if label_layers is not None
+                    else ""
+                )
+
+                # Already cached before this call -> emit "cached" and return immediately
+                if total_missing_bytes == 0 and not freshly_created_parts:
+                    msg = (
+                        f"Model shard (layers {label_layers[0]}..{label_layers[1]}) ready from ~/.shardai/models."
+                        if label_layers is not None
+                        else f"Model '{part_paths[0].name}' ready from ~/.shardai/models."
+                    )
+                    if emit_terminal_completed:
+                        _emit(
+                            DownloadProgressEvent(
+                                model_id=model_id,
+                                status="cached",
+                                progress_percent=100.0,
+                                downloaded_bytes=total_required_bytes,
+                                total_bytes=total_required_bytes,
+                                local_path=str(part_paths[0]),
+                                message=msg,
+                            )
+                        )
+                    return ("cached", total_required_bytes, shard_desc)
+
+                # 3. Stream only the missing byte intervals into each sparse part file
+                transferred_bytes = max(0, total_required_bytes - total_missing_bytes)
+                last_emit_ts = 0.0
+
+                for p_url, p_path in zip(part_urls, part_paths, strict=True):
+                    part_missing = missing_by_part[p_path]
+                    if not part_missing:
+                        continue
+                    with p_path.open("r+b") as part_handle:
+                        for m_start, m_end in part_missing:
+                            def _on_chunk(n_bytes: int, _name: str = p_path.name) -> None:
+                                nonlocal transferred_bytes, last_emit_ts
+                                transferred_bytes += n_bytes
+                                now = time.monotonic()
+                                if now - last_emit_ts >= 0.15 or (
+                                    total_required_bytes > 0
+                                    and transferred_bytes >= total_required_bytes
+                                ):
+                                    last_emit_ts = now
+                                    pct = (
+                                        min(
+                                            99.9,
+                                            round(
+                                                (transferred_bytes / float(total_required_bytes))
+                                                * 100.0,
+                                                1,
+                                            ),
+                                        )
+                                        if total_required_bytes > 0
+                                        else 0.0
+                                    )
+                                    _emit(
+                                        DownloadProgressEvent(
+                                            model_id=model_id,
+                                            status="downloading",
+                                            progress_percent=pct,
+                                            downloaded_bytes=transferred_bytes,
+                                            total_bytes=total_required_bytes,
+                                            message=f"Downloading {_name}{shard_desc} ({pct:.1f}%)...",
+                                        )
+                                    )
+
+                            seg_out = await self._stream_http_range_into_file(
+                                client,
+                                logical_url=p_url,
+                                base_headers=base_headers,
+                                range_start=m_start,
+                                range_end_inclusive=m_end - 1,
+                                handle=part_handle,
+                                artifact_name=p_path.name,
+                                expected_etag=part_etags[p_path],
+                                on_chunk_bytes=_on_chunk,
+                                redirect_cache=redirect_cache,
+                            )
+                            if not seg_out.supported:
+                                raise RuntimeError(
+                                    f"Server dropped HTTP Range support while downloading '{p_path.name}'."
+                                )
+                            if part_etags[p_path] is None and seg_out.etag is not None:
+                                part_etags[p_path] = seg_out.etag
+
+                            present_intervals[p_path] = _save_shard_manifest(
+                                p_path,
+                                total_size=part_total_sizes[p_path],
+                                etag=part_etags[p_path],
+                                intervals=[*present_intervals[p_path], (m_start, m_end)],
+                            )
+
+                if emit_terminal_completed:
+                    done_msg = (
+                        f"Downloaded {part_paths[0].name}{shard_desc} into ~/.shardai/models."
+                    )
+                    _emit(
+                        DownloadProgressEvent(
+                            model_id=model_id,
+                            status="completed",
+                            progress_percent=100.0,
+                            downloaded_bytes=total_required_bytes,
+                            total_bytes=total_required_bytes,
+                            local_path=str(part_paths[0]),
+                            message=done_msg,
+                        )
+                    )
+                return ("completed", total_required_bytes, shard_desc)
+        except _RemoteArtifactChangedError:
+            if not _allow_stale_reset:
+                raise
+            logger.warning(
+                "Upstream GGUF changed since partial shard cache was created; resetting '%s'.",
+                part_paths[0].name,
+            )
+            for p_path in part_paths:
+                p_path.unlink(missing_ok=True)
+                shard_manifest_path(p_path).unlink(missing_ok=True)
+            return await self._ensure_gguf_shard_via_http_range(
+                model_id=model_id,
+                part_urls=part_urls,
+                part_paths=part_paths,
+                base_headers=base_headers,
+                min_bytes=min_bytes,
+                shard_layer_start=shard_layer_start,
+                shard_layer_end=shard_layer_end,
+                shard_range_resolver=shard_range_resolver,
+                _emit=_emit,
+                emit_terminal_completed=emit_terminal_completed,
+                _allow_stale_reset=False,
+            )
+
     async def _ensure_direct_url_downloaded(
         self,
         url: str,
         filename: str | None,
         _emit: Callable[[DownloadProgressEvent], None],
+        shard_layer_start: int | None = None,
+        shard_layer_end: int | None = None,
+        shard_range_resolver: ShardRangeResolver | None = None,
     ) -> Path:
         """Stream a `.gguf` file from a validated public HTTP/HTTPS URL into `~/.shardai/models/`."""
         target_path = self.resolve_direct_url_path(url, filename=filename)
@@ -1646,7 +2405,7 @@ class ModelDownloader:
             )
         )
 
-        if is_valid_gguf_file(target_path, min_bytes=min_bytes):
+        if is_complete_gguf_file(target_path, min_bytes=min_bytes):
             size_bytes = target_path.stat().st_size
             _emit(
                 DownloadProgressEvent(
@@ -1661,12 +2420,34 @@ class ModelDownloader:
             )
             return target_path
 
+        wants_range_or_gap_fill = (
+            shard_range_resolver is not None
+            or (shard_layer_start is not None and shard_layer_end is not None)
+            or is_partial_gguf_shard(target_path)
+        )
+        if wants_range_or_gap_fill and not (is_offline_mode() and self._http_transport is None):
+            range_ok = await self._ensure_gguf_shard_via_http_range(
+                model_id=url,
+                part_urls=[url.strip()],
+                part_paths=[target_path],
+                base_headers=None,
+                min_bytes=min_bytes,
+                shard_layer_start=shard_layer_start,
+                shard_layer_end=shard_layer_end,
+                shard_range_resolver=shard_range_resolver,
+                _emit=_emit,
+                emit_terminal_completed=True,
+            )
+            if range_ok is not None:
+                return target_path
+
         if target_path.is_file():
             logger.warning(
                 "Cached file '%s' failed GGUF validation (size=%d); re-downloading.",
                 target_path.name,
                 target_path.stat().st_size,
             )
+            shard_manifest_path(target_path).unlink(missing_ok=True)
 
         if is_offline_mode() and self._http_transport is None:
             return await self._simulate_offline_gguf(url, target_path, _emit)
@@ -1894,6 +2675,7 @@ class ModelDownloader:
         shard_layer_end: int | None,
         _emit: Callable[[DownloadProgressEvent], None],
         mmproj_filename: str | None = None,
+        shard_range_resolver: ShardRangeResolver | None = None,
     ) -> DownloadedModelArtifacts:
         """Download `.gguf` (+ optional `mmproj-*.gguf`) or Safetensors from Hugging Face/Catalog."""
         catalog_entry = self.lookup_catalog_entry(model_id)
@@ -2105,7 +2887,7 @@ class ModelDownloader:
                 message=f"Checking ~/.shardai/models for {target_path.name}...",
             )
         )
-        if all(is_valid_gguf_file(p, min_bytes=MIN_ONLINE_GGUF_BYTES) for p in part_paths):
+        if all(is_complete_gguf_file(p, min_bytes=MIN_ONLINE_GGUF_BYTES) for p in part_paths):
             mmproj_path = await self._ensure_mmproj_downloaded(
                 model_id=model_id,
                 repo_id=repo_id,
@@ -2131,6 +2913,67 @@ class ModelDownloader:
             )
             return DownloadedModelArtifacts(model_path=target_path, mmproj_path=mmproj_path)
 
+        wants_hf_range = (
+            shard_range_resolver is not None
+            or (shard_layer_start is not None and shard_layer_end is not None)
+            or any(is_partial_gguf_shard(p) for p in part_paths)
+        )
+        can_use_hf_range = (
+            hf_hub_url is not None
+            and (self._http_transport is not None or hf_hub_download is _ORIG_HF_HUB_DOWNLOAD)
+        )
+        if wants_hf_range and can_use_hf_range:
+            assert hf_hub_url is not None
+            part_urls = [
+                hf_hub_url(repo_id=repo_id, filename=part_fn)
+                for part_fn in split_filenames
+            ]
+            hf_headers: dict[str, str] = (
+                dict(build_hf_headers()) if build_hf_headers is not None else {}
+            )
+            range_res = await self._ensure_gguf_shard_via_http_range(
+                model_id=model_id,
+                part_urls=part_urls,
+                part_paths=part_paths,
+                base_headers=hf_headers,
+                min_bytes=MIN_ONLINE_GGUF_BYTES,
+                shard_layer_start=shard_layer_start,
+                shard_layer_end=shard_layer_end,
+                shard_range_resolver=shard_range_resolver,
+                _emit=_emit,
+                emit_terminal_completed=False,
+            )
+            if range_res is not None:
+                range_status, range_total_bytes, shard_desc = range_res
+                mmproj_path = await self._ensure_mmproj_downloaded(
+                    model_id=model_id,
+                    repo_id=repo_id,
+                    mmproj_filename=resolved_mmproj,
+                    repo_files=repo_files,
+                    is_vision_catalog=is_vision_catalog,
+                    _emit=_emit,
+                )
+                self._resolved_mmproj_paths[model_id] = mmproj_path
+                self._resolved_mmproj_paths[repo_id] = mmproj_path
+                msg = (
+                    f"Model '{resolved_filename}'{shard_desc} ready from ~/.shardai/models."
+                    if range_status == "cached"
+                    else f"Downloaded {target_path.name}{shard_desc} into ~/.shardai/models."
+                )
+                _emit(
+                    DownloadProgressEvent(
+                        model_id=model_id,
+                        status=range_status,
+                        progress_percent=100.0,
+                        downloaded_bytes=range_total_bytes,
+                        total_bytes=range_total_bytes,
+                        local_path=str(target_path),
+                        mmproj_path=str(mmproj_path) if mmproj_path is not None else None,
+                        message=msg,
+                    )
+                )
+                return DownloadedModelArtifacts(model_path=target_path, mmproj_path=mmproj_path)
+
         loop = asyncio.get_running_loop()
         final_part_paths: list[Path] = []
         completed_bytes_before_part = 0
@@ -2138,7 +2981,7 @@ class ModelDownloader:
         for part_idx, (part_fn, part_path) in enumerate(
             zip(split_filenames, part_paths, strict=True)
         ):
-            if is_valid_gguf_file(part_path, min_bytes=MIN_ONLINE_GGUF_BYTES):
+            if is_complete_gguf_file(part_path, min_bytes=MIN_ONLINE_GGUF_BYTES):
                 completed_bytes_before_part += part_path.stat().st_size
                 final_part_paths.append(part_path)
                 continue
@@ -2150,6 +2993,7 @@ class ModelDownloader:
                     part_path.stat().st_size,
                 )
                 part_path.unlink(missing_ok=True)
+                shard_manifest_path(part_path).unlink(missing_ok=True)
 
             part_path.parent.mkdir(parents=True, exist_ok=True)
             base_pct = (part_idx / float(total_parts)) * 100.0
@@ -2240,6 +3084,7 @@ class ModelDownloader:
         source_type: str = "catalog",
         filename: str | None = None,
         mmproj_filename: str | None = None,
+        shard_range_resolver: ShardRangeResolver | None = None,
     ) -> DownloadedModelArtifacts:
         """Prepare model artifacts (`model_path` and optional `mmproj_path`) for any source."""
         cleaned_id: str = model_id.strip()
@@ -2307,7 +3152,104 @@ class ModelDownloader:
 
             self._resolved_mmproj_paths[cleaned_id] = resolved_local_mmproj
             part_paths, _ = resolve_split_gguf_part_paths(local_path)
-            size_bytes = sum(p.resolve().stat().st_size for p in part_paths)
+            partial_parts = [p for p in part_paths if is_partial_gguf_shard(p)]
+            if partial_parts:
+                if shard_layer_start is None or shard_layer_end is None:
+                    raise ValueError(
+                        f"Local GGUF '{local_path.name}' is a partial layer shard; "
+                        "full weights are required."
+                    )
+                from models.gguf_shard_loader import (
+                    SUPPORTED_GGUF_ARCHITECTURES,
+                    compute_gguf_shard_byte_ranges,
+                    read_gguf_header_and_tensors,
+                    validate_gguf_shard_manifest_coverage,
+                )
+
+                try:
+                    local_index = await asyncio.to_thread(read_gguf_header_and_tensors, local_path)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Failed to read local partial GGUF header for '{local_path.name}': {exc}"
+                    ) from exc
+
+                arch = str(local_index.metadata.get("general.architecture") or "").strip().lower()
+                if arch not in SUPPORTED_GGUF_ARCHITECTURES:
+                    raise ValueError(
+                        f"Local partial GGUF '{local_path.name}' uses unsupported architecture "
+                        f"'{arch}' for partial layer sharding; full weights are required."
+                    )
+
+                try:
+                    required_by_part, actual_layers, is_full_model = await asyncio.to_thread(
+                        compute_gguf_shard_byte_ranges,
+                        local_index,
+                        int(shard_layer_start),
+                        int(shard_layer_end),
+                        min_prefix_bytes=FINGERPRINT_HEAD_BYTES,
+                    )
+                except Exception as exc:
+                    raise ValueError(
+                        f"Failed to compute required byte ranges for local partial GGUF "
+                        f"'{local_path.name}': {exc}"
+                    ) from exc
+
+                if is_full_model:
+                    raise ValueError(
+                        f"Local GGUF '{local_path.name}' is a partial layer shard; full weights "
+                        f"are required for Solo full-model execution (layers 0..{actual_layers - 1})."
+                    )
+
+                try:
+                    await asyncio.to_thread(
+                        validate_gguf_shard_manifest_coverage,
+                        local_index,
+                        int(shard_layer_start),
+                        int(shard_layer_end),
+                    )
+                except RuntimeError as exc:
+                    raise ValueError(str(exc)) from exc
+
+                part1_path = part_paths[0]
+                if is_partial_gguf_shard(part1_path):
+                    part1_manifest = await asyncio.to_thread(_load_shard_manifest, part1_path)
+                    if part1_manifest is None:
+                        raise ValueError(
+                            f"Local partial GGUF shard '{part1_path.name}' has a missing or "
+                            "corrupted shard manifest."
+                        )
+                    part1_size = part1_path.resolve().stat().st_size
+                    if part1_size != part1_manifest[0]:
+                        raise ValueError(
+                            f"Local partial GGUF shard '{part1_path.name}' size ({part1_size}) "
+                            f"does not match shard manifest total_size ({part1_manifest[0]})."
+                        )
+                    prefix_end = min(
+                        part1_size,
+                        max(FINGERPRINT_HEAD_BYTES, int(local_index.data_offset)),
+                    )
+                    if prefix_end > 0:
+                        missing_prefix = missing_byte_intervals(
+                            [(0, prefix_end)], part1_manifest[2]
+                        )
+                        if missing_prefix:
+                            raise ValueError(
+                                f"Local partial GGUF shard '{part1_path.name}' is missing "
+                                f"required header/fingerprint prefix bytes {missing_prefix}."
+                            )
+
+                c_start = max(0, min(int(shard_layer_start), actual_layers - 1))
+                c_end = max(c_start, min(int(shard_layer_end), actual_layers - 1))
+                size_bytes = sum(
+                    sum_byte_intervals(required_by_part.get(p, [])) for p in part_paths
+                )
+                ready_message = (
+                    f"Local partial GGUF shard ready ({local_path.name} "
+                    f"[layers {c_start}..{c_end}])."
+                )
+            else:
+                size_bytes = sum(p.resolve().stat().st_size for p in part_paths)
+                ready_message = f"Local GGUF ready ({local_path.name})."
             _emit(
                 DownloadProgressEvent(
                     model_id=model_id,
@@ -2319,7 +3261,7 @@ class ModelDownloader:
                     mmproj_path=(
                         str(resolved_local_mmproj) if resolved_local_mmproj is not None else None
                     ),
-                    message=f"Local GGUF ready ({local_path.name}).",
+                    message=ready_message,
                 )
             )
             return DownloadedModelArtifacts(
@@ -2332,6 +3274,9 @@ class ModelDownloader:
                 url=cleaned_id,
                 filename=filename,
                 _emit=_emit,
+                shard_layer_start=shard_layer_start,
+                shard_layer_end=shard_layer_end,
+                shard_range_resolver=shard_range_resolver,
             )
             self._resolved_mmproj_paths[cleaned_id] = None
             return DownloadedModelArtifacts(model_path=direct_path, mmproj_path=None)
@@ -2359,6 +3304,7 @@ class ModelDownloader:
             shard_layer_end=shard_layer_end,
             _emit=_emit,
             mmproj_filename=mmproj_filename,
+            shard_range_resolver=shard_range_resolver,
         )
         self._resolved_mmproj_paths[cleaned_id] = artifacts.mmproj_path
         return artifacts
@@ -2372,6 +3318,7 @@ class ModelDownloader:
         source_type: str = "catalog",
         filename: str | None = None,
         mmproj_filename: str | None = None,
+        shard_range_resolver: ShardRangeResolver | None = None,
     ) -> Path:
         """Prepare any model source (`catalog`, `huggingface`, `direct_url`, or `local_file`)."""
         artifacts = await self.ensure_model_artifacts_downloaded(
@@ -2382,5 +3329,6 @@ class ModelDownloader:
             source_type=source_type,
             filename=filename,
             mmproj_filename=mmproj_filename,
+            shard_range_resolver=shard_range_resolver,
         )
         return artifacts.model_path

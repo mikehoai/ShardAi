@@ -160,6 +160,8 @@ def calculate_max_layers(
     ram_gb: int,
     model_path: Path | None = None,
     requested_start: int = 0,
+    explicit_total_layers: int | None = None,
+    explicit_model_size_gb: float | None = None,
 ) -> LayerAllocationPlan:
     """Compute the maximum transformer layers (`n_layers`) safely loadable within `ram_gb`.
 
@@ -215,6 +217,11 @@ def calculate_max_layers(
             actual_bytes = model_path.stat().st_size
             if actual_bytes > 1_048_576:
                 model_size_gb = actual_bytes / float(1024**3)
+
+    if explicit_total_layers is not None and explicit_total_layers > 0:
+        total_layers = int(explicit_total_layers)
+    if explicit_model_size_gb is not None and explicit_model_size_gb > 0:
+        model_size_gb = float(explicit_model_size_gb)
 
     per_layer_gb: float = model_size_gb / float(total_layers)
     per_layer_mb: float = round(per_layer_gb * 1024.0, 2)

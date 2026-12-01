@@ -10,7 +10,8 @@ Security & Architecture Notes:
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections import deque
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, closing
 import dataclasses
 import inspect
@@ -49,9 +50,11 @@ from models.downloader import (
     ModelDownloader,
     compute_model_fingerprint,
     is_offline_mode,
+    is_partial_gguf_shard,
     is_valid_gguf_file,
     normalize_hf_repo_id,
     read_hf_config_summary,
+    resolve_split_gguf_part_paths,
     sanitize_catalog_entries,
     sanitize_catalog_entry,
 )
@@ -627,6 +630,77 @@ def _first_uncovered_layer(peers: list[PeerNodeInfo], total_layers: int) -> int 
         if layer_idx not in covered:
             return layer_idx
     return None
+
+
+def _allocate_swarm_layer_range(
+    total_layers: int,
+    max_layers_can_hold: int,
+    peers: Sequence[PeerNodeInfo],
+) -> tuple[int, int, PeerRole]:
+    """Allocate `(start_layer, end_layer, role)` dynamically by RAM capacity across N peers.
+
+    Mirrors the Cloud Signaling Tracker's `O(N)` layer orchestrator so public/LAN swarms
+    scale cleanly from 2 to 100+ heterogeneous RAM peers without fixed percentage splits:
+    - Case 1 (Coverage < 100%): assigns the next contiguous uncovered range up to `capacity`
+      with `PeerRole.PRIMARY`.
+    - Case 2 (Coverage == 100%): slides a window of size `capacity` using a monotonic deque
+      to reinforce the lowest-redundancy layer span with `PeerRole.BACKUP`.
+    """
+    safe_total = max(1, int(total_layers))
+    capacity = max(1, min(int(max_layers_can_hold), safe_total))
+    counts = [0] * safe_total
+
+    for peer in peers:
+        s = int(peer.shard_layer_start)
+        e = int(peer.shard_layer_end)
+        if e < 0 or s >= safe_total or e < s:
+            continue
+        clamped_s = max(0, s)
+        clamped_e = min(safe_total - 1, e)
+        for layer_idx in range(clamped_s, clamped_e + 1):
+            counts[layer_idx] += 1
+
+    first_uncovered = next((idx for idx, cnt in enumerate(counts) if cnt == 0), None)
+    if first_uncovered is not None:
+        end_layer = first_uncovered
+        while (
+            end_layer + 1 < safe_total
+            and counts[end_layer + 1] == 0
+            and (end_layer - first_uncovered + 1) < capacity
+        ):
+            end_layer += 1
+        return first_uncovered, end_layer, PeerRole.PRIMARY
+
+    min_deque: deque[int] = deque()
+    window_sum = 0
+    best_start = 0
+    best_sum: float = math.inf
+    best_min_layer: float = math.inf
+
+    for idx in range(safe_total):
+        cnt = counts[idx]
+        window_sum += cnt
+        if idx >= capacity:
+            window_sum -= counts[idx - capacity]
+
+        while min_deque and counts[min_deque[-1]] >= cnt:
+            min_deque.pop()
+        min_deque.append(idx)
+
+        window_start = idx - capacity + 1
+        if min_deque[0] < window_start:
+            min_deque.popleft()
+
+        if window_start >= 0:
+            window_min = counts[min_deque[0]]
+            if window_sum < best_sum or (
+                window_sum == best_sum and window_min < best_min_layer
+            ):
+                best_sum = float(window_sum)
+                best_min_layer = float(window_min)
+                best_start = window_start
+
+    return best_start, best_start + capacity - 1, PeerRole.BACKUP
 
 
 def _lan_discovery_wait_seconds() -> float:
@@ -3969,29 +4043,29 @@ async def get_available_rooms() -> list[RoomLobbyItem]:
     return rooms_list
 
 
-async def _verify_cloud_room_join_permission(
+async def _verify_cloud_room_join_permission_with_peers(
     room_id: str,
     model_id: str,
     network_mode: NetworkMode = NetworkMode.INTERNET,
     room_key: str | None = None,
-) -> tuple[bool, str]:
-    """Verify with the Cloud Signaling Tracker whether this node may join `room_id`.
+) -> tuple[bool, str, list[PeerNodeInfo]]:
+    """Verify room join eligibility and return discovered active peers in `room_id`.
 
     Raises `HTTPException` (403 or 409) immediately on deterministic tracker rejection so
     no model download or offline fallback occurs. Genuine network/5xx errors allow
     continuation into the existing LAN / Offline Solo fallback chain.
     """
     if not _is_tracker_enabled() or network_mode != NetworkMode.INTERNET:
-        return True, "Cloud pre-flight skipped for LAN/offline mode."
+        return True, "Cloud pre-flight skipped for LAN/offline mode.", []
 
     try:
-        await runtime.tracker_client.check_room_join(
+        existing_peers = await runtime.tracker_client.check_room_join(
             model_id=model_id,
             room_id=room_id,
             room_key=room_key,
         )
         runtime.last_tracker_reachable = True
-        return True, f"Room '{room_id}' is available to join."
+        return True, f"Room '{room_id}' is available to join.", existing_peers
     except httpx.HTTPStatusError as http_exc:
         status_code = http_exc.response.status_code
         if status_code == status.HTTP_403_FORBIDDEN:
@@ -4016,14 +4090,30 @@ async def _verify_cloud_room_join_permission(
             "Tracker room check returned HTTP %d; allowing offline/LAN fallback.",
             status_code,
         )
-        return True, "Cloud tracker returned a transient error; offline/LAN fallback enabled."
+        return True, "Cloud tracker returned a transient error; offline/LAN fallback enabled.", []
     except (TrackerUnreachableError, httpx.HTTPError, OSError) as tracker_exc:
         runtime.last_tracker_reachable = False
         logger.warning(
             "Cloudflare Tracker unreachable during room pre-flight (%s); allowing offline/LAN fallback.",
             tracker_exc,
         )
-        return True, "Cloud tracker unreachable; offline/LAN fallback enabled."
+        return True, "Cloud tracker unreachable; offline/LAN fallback enabled.", []
+
+
+async def _verify_cloud_room_join_permission(
+    room_id: str,
+    model_id: str,
+    network_mode: NetworkMode = NetworkMode.INTERNET,
+    room_key: str | None = None,
+) -> tuple[bool, str]:
+    """Verify with the Cloud Signaling Tracker whether this node may join `room_id`."""
+    allowed, msg, _peers = await _verify_cloud_room_join_permission_with_peers(
+        room_id=room_id,
+        model_id=model_id,
+        network_mode=network_mode,
+        room_key=room_key,
+    )
+    return allowed, msg
 
 
 @app.post(
@@ -4114,6 +4204,7 @@ async def stream_model_download(
     shard_layer_start: int | None = None,
     shard_layer_end: int | None = None,
     ram_gb: int | None = None,
+    allow_ssd_offload: bool = False,
     source_type: ModelSourceType = ModelSourceType.CATALOG,
     filename: str | None = None,
     mmproj_filename: str | None = None,
@@ -4132,13 +4223,30 @@ async def stream_model_download(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=str(val_exc),
             ) from val_exc
+
+    preflight_peers: list[PeerNodeInfo] = []
     if cleaned_room_id:
-        await _verify_cloud_room_join_permission(
+        _allowed, _msg, preflight_peers = await _verify_cloud_room_join_permission_with_peers(
             room_id=cleaned_room_id,
             model_id=model_id.strip(),
             network_mode=network_mode,
             room_key=room_key,
         )
+        if not preflight_peers and network_mode == NetworkMode.LAN and not is_offline_mode():
+            try:
+                lan_beacons = await _scan_all_lan_beacons(
+                    udp_timeout_seconds=0.1,
+                    zeroconf_wait_seconds=0.25,
+                )
+                preflight_peers = _lan_peers_for_room(
+                    lan_beacons,
+                    room_id=cleaned_room_id,
+                    self_node_id=runtime.node_id or "",
+                    total_layers=MAX_MODEL_LAYERS,
+                    model_id=model_id.strip(),
+                )
+            except Exception:
+                preflight_peers = []
 
     try:
         cleaned_id = model_id.strip()
@@ -4174,12 +4282,55 @@ async def stream_model_download(
 
     resolved_start = shard_layer_start
     resolved_end = shard_layer_end
+    shard_range_resolver: Callable[[int, float], tuple[int, int] | None] | None = None
+
     if resolved_start is None and resolved_end is None and ram_gb is not None:
-        pre_plan = await asyncio.to_thread(
-            calculate_max_layers, model_id=model_id, ram_gb=max(2, ram_gb)
+        effective_dl_ram = max(2, int(ram_gb))
+        est_init = await asyncio.to_thread(
+            calculate_max_layers,
+            model_id=model_id,
+            ram_gb=effective_dl_ram,
         )
-        resolved_start = pre_plan.shard_layer_start
-        resolved_end = pre_plan.shard_layer_end
+        if allow_ssd_offload and not preflight_peers:
+            resolved_start = None
+            resolved_end = None
+        elif preflight_peers:
+            s_init, e_init, _role = _allocate_swarm_layer_range(
+                est_init.total_layers,
+                est_init.n_layers,
+                preflight_peers,
+            )
+            resolved_start, resolved_end = s_init, e_init
+        else:
+            resolved_start = est_init.shard_layer_start
+            resolved_end = est_init.shard_layer_end
+
+        def _resolve_gguf_shard_bounds(
+            actual_total_layers: int,
+            actual_size_gb: float,
+        ) -> tuple[int, int] | None:
+            if allow_ssd_offload and not preflight_peers:
+                return None
+            cap_plan = calculate_max_layers(
+                model_id=model_id,
+                ram_gb=effective_dl_ram,
+                explicit_total_layers=actual_total_layers,
+                explicit_model_size_gb=actual_size_gb,
+            )
+            if preflight_peers:
+                alloc_start, alloc_end, _alloc_role = _allocate_swarm_layer_range(
+                    actual_total_layers,
+                    cap_plan.n_layers,
+                    preflight_peers,
+                )
+            else:
+                alloc_start = cap_plan.shard_layer_start
+                alloc_end = cap_plan.shard_layer_end
+            if alloc_start <= 0 and alloc_end >= actual_total_layers - 1:
+                return None
+            return (alloc_start, alloc_end)
+
+        shard_range_resolver = _resolve_gguf_shard_bounds
 
     progress_queue: asyncio.Queue[DownloadProgressEvent | None] = asyncio.Queue()
 
@@ -4196,6 +4347,7 @@ async def stream_model_download(
                 source_type=source_type.value,
                 filename=filename,
                 mmproj_filename=mmproj_filename,
+                shard_range_resolver=shard_range_resolver,
             )
         except Exception as exc:
             progress_queue.put_nowait(
@@ -4335,6 +4487,54 @@ async def _release_runtime_resources(target_state: NodeState) -> None:
         runtime.p2p_listen_port = None
         runtime.n_layers = 0
         runtime.state = target_state
+
+
+def _path_has_partial_gguf_shard(model_path: Path) -> bool:
+    """Return True if `model_path` is a `.gguf` (single or split) with any partial shard manifest."""
+    if not model_path.is_file() or model_path.suffix.lower() != ".gguf":
+        return False
+    try:
+        part_paths, _ = resolve_split_gguf_part_paths(model_path)
+    except Exception:
+        part_paths = [model_path]
+    return any(is_partial_gguf_shard(part_path) for part_path in part_paths)
+
+
+async def _download_model_with_http_errors(
+    request: StartNodeRequest,
+    *,
+    shard_layer_start: int | None,
+    shard_layer_end: int | None,
+) -> Path:
+    """Resolve/download model weights and translate `LOCAL_FILE` errors into HTTP statuses."""
+    try:
+        return await runtime.model_downloader.ensure_model_downloaded(
+            request.model_id,
+            shard_layer_start=shard_layer_start,
+            shard_layer_end=shard_layer_end,
+            source_type=request.source_type.value,
+            filename=request.filename,
+            mmproj_filename=request.mmproj_filename,
+        )
+    except PermissionError as perm_exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(perm_exc),
+        ) from perm_exc
+    except FileNotFoundError as not_found_exc:
+        if request.source_type == ModelSourceType.LOCAL_FILE:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(not_found_exc),
+            ) from not_found_exc
+        raise
+    except ValueError as val_exc:
+        if request.source_type == ModelSourceType.LOCAL_FILE:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(val_exc),
+            ) from val_exc
+        raise
 
 
 async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
@@ -4635,14 +4835,12 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
             if discovered_peers:
                 network_status = NetworkStatus.LAN_ONLY
                 if not request.exact_shard_range:
-                    # Fill the first layer gap left by LAN peers; if fully covered, be a Backup.
-                    gap_start = _first_uncovered_layer(discovered_peers, total_model_layers)
-                    if gap_start is None:
-                        assigned_role = PeerRole.BACKUP
-                        gap_start = 0
-                    target_start = gap_start
-                    target_end = min(
-                        total_model_layers - 1, target_start + max_layers_can_hold - 1
+                    # Fill the first uncovered layer gap, or reinforce the lowest-redundancy
+                    # window as a Backup replica when coverage is already 100%.
+                    target_start, target_end, assigned_role = _allocate_swarm_layer_range(
+                        total_model_layers,
+                        max_layers_can_hold,
+                        discovered_peers,
                     )
                 logger.info(
                     "LAN Room '%s': %d peer(s) found; hosting layers %d..%d as %s.",
@@ -4679,34 +4877,13 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 )
 
         # 4. Download/resolve ONLY the Cloud-assigned shard layers [target_start..target_end]
-        try:
-            local_model_path = await runtime.model_downloader.ensure_model_downloaded(
-                request.model_id,
-                shard_layer_start=target_start,
-                shard_layer_end=target_end,
-                source_type=request.source_type.value,
-                filename=request.filename,
-                mmproj_filename=request.mmproj_filename,
-            )
-        except PermissionError as perm_exc:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=str(perm_exc),
-            ) from perm_exc
-        except FileNotFoundError as not_found_exc:
-            if request.source_type == ModelSourceType.LOCAL_FILE:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=str(not_found_exc),
-                ) from not_found_exc
-            raise
-        except ValueError as val_exc:
-            if request.source_type == ModelSourceType.LOCAL_FILE:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=str(val_exc),
-                ) from val_exc
-            raise
+        downloaded_start = target_start
+        downloaded_end = target_end
+        local_model_path = await _download_model_with_http_errors(
+            request,
+            shard_layer_start=target_start,
+            shard_layer_end=target_end,
+        )
         model_fingerprint: str = await asyncio.to_thread(
             compute_model_fingerprint, local_model_path
         )
@@ -4815,6 +4992,20 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                     request.shard_layer_end = final_end
             except Exception as fp_exc:
                 logger.debug("Optional post-download tracker sync skipped: %s", fp_exc)
+
+        is_solo_full_model = final_start == 0 and final_end >= (final_total_layers - 1)
+        needs_full_weights = ssd_offload_active or is_solo_full_model
+        bounds_changed = final_start != downloaded_start or final_end != downloaded_end
+        has_partial_shard = _path_has_partial_gguf_shard(local_model_path)
+        if (has_partial_shard and (bounds_changed or needs_full_weights)) or (
+            local_model_path.is_dir()
+            and (final_start < downloaded_start or final_end > downloaded_end)
+        ):
+            local_model_path = await _download_model_with_http_errors(
+                request,
+                shard_layer_start=None if needs_full_weights else final_start,
+                shard_layer_end=None if needs_full_weights else final_end,
+            )
 
         final_est_ram = min(
             request.max_ram_mb,

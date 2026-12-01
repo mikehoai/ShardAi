@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any
 
+from models.downloader import is_partial_gguf_shard, resolve_split_gguf_part_paths
 from models.gguf_shard_loader import (
     GgufSimpleKVCache,
     can_load_gguf_pytorch_shard,
@@ -241,30 +242,40 @@ class ShardModelRunner:
                 is_multinode = not (self.is_head_node and self.is_tail_node)
                 if is_multinode and can_load_gguf_pytorch_shard(candidate):
                     self._init_pytorch_shard_from_gguf(candidate)
-                elif candidate.stat().st_size > 1_048_576:
-                    if is_multinode:
-                        logger.warning(
-                            "Multi-node GGUF '%s' (layers %d..%d/%d) is unsupported by PyTorch "
-                            "layer sharding; falling back to llama_cpp.",
-                            candidate.name,
-                            self.shard_layer_start,
-                            self.shard_layer_end,
-                            self.total_layers,
-                        )
+                else:
                     try:
-                        self._init_llama_cpp(str(candidate), self.n_layers)
+                        part_paths, _ = resolve_split_gguf_part_paths(candidate)
                     except Exception:
+                        part_paths = [candidate]
+                    if any(is_partial_gguf_shard(p) for p in part_paths):
+                        raise RuntimeError(
+                            f"GGUF file '{candidate.name}' is a partial layer shard; "
+                            "full weights must be downloaded before running Solo full-model inference."
+                        )
+                    if candidate.stat().st_size > 1_048_576:
+                        if is_multinode:
+                            logger.warning(
+                                "Multi-node GGUF '%s' (layers %d..%d/%d) is unsupported by PyTorch "
+                                "layer sharding; falling back to llama_cpp.",
+                                candidate.name,
+                                self.shard_layer_start,
+                                self.shard_layer_end,
+                                self.total_layers,
+                            )
+                        try:
+                            self._init_llama_cpp(str(candidate), self.n_layers)
+                        except Exception:
+                            if is_multinode and self._native_handle is None:
+                                logger.warning(
+                                    "Multi-node GGUF '%s' fallback to llama_cpp failed (_native_handle is None).",
+                                    candidate.name,
+                                )
+                            raise
                         if is_multinode and self._native_handle is None:
                             logger.warning(
-                                "Multi-node GGUF '%s' fallback to llama_cpp failed (_native_handle is None).",
+                                "Multi-node GGUF '%s' fallback to llama_cpp completed without a native handle (_native_handle is None).",
                                 candidate.name,
                             )
-                        raise
-                    if is_multinode and self._native_handle is None:
-                        logger.warning(
-                            "Multi-node GGUF '%s' fallback to llama_cpp completed without a native handle (_native_handle is None).",
-                            candidate.name,
-                        )
 
     @property
     def is_real_model(self) -> bool:
