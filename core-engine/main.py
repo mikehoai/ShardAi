@@ -3507,18 +3507,22 @@ class LocalNodeRuntime:
     def to_status_response(
         self,
         message: str = "",
+        *,
         include_session_token: bool = True,
     ) -> NodeStatusResponse:
         """Build a typed status snapshot for the Tauri UI."""
         is_running: bool = self.state == NodeState.RUNNING
+        hide_private_room: bool = not include_session_token and (
+            self.is_private or self.is_unlisted
+        )
         return NodeStatusResponse(
             state=self.state,
             node_id=self.node_id,
             model_id=self.model_id,
-            model_path=self.model_path,
-            mmproj_path=self.mmproj_path,
+            model_path=self.model_path if include_session_token else None,
+            mmproj_path=self.mmproj_path if include_session_token else None,
             network_mode=self.network_mode,
-            room_id=self.room_id,
+            room_id=None if hide_private_room else self.room_id,
             is_private=self.is_private,
             is_unlisted=self.is_unlisted,
             role=self.role,
@@ -3531,7 +3535,7 @@ class LocalNodeRuntime:
             allocated_vram_mb=self.memory_manager.allocated_vram_mb,
             p2p_listen_port=self.p2p_listen_port,
             connected_peers_count=len(self.peers),
-            peers=self.peers,
+            peers=self.peers if include_session_token else [],
             session_token=(
                 self.session_token if (is_running and include_session_token) else None
             ),
@@ -3544,11 +3548,15 @@ class LocalNodeRuntime:
             ssd_offload_active=self.ssd_offload_active if is_running else False,
             source_type=self.source_type if is_running else None,
             model_fingerprint=self.model_fingerprint if is_running else None,
-            public_ip=self.public_ip if is_running else None,
+            public_ip=self.public_ip if (is_running and include_session_token) else None,
             upnp_mapped=(self.upnp_mapped_port is not None) if is_running else False,
             relay_connected=self.relay_client.is_connected if is_running else False,
             p2p_quic_enabled=self.quic_transport.is_running if is_running else False,
-            p2p_endpoint_id=self.quic_transport.endpoint_id if is_running else None,
+            p2p_endpoint_id=(
+                self.quic_transport.endpoint_id
+                if (is_running and include_session_token)
+                else None
+            ),
             p2p_direct_peers_count=(
                 self.quic_transport.get_direct_peers_count() if is_running else 0
             ),
@@ -4023,7 +4031,10 @@ async def _verify_cloud_room_join_permission(
     response_model=CheckRoomJoinResponse,
     status_code=status.HTTP_200_OK,
 )
-async def check_room_join(request: CheckRoomJoinRequest) -> CheckRoomJoinResponse:
+async def check_room_join(
+    request: CheckRoomJoinRequest,
+    _ipc_auth: None = Depends(verify_local_ipc_token),
+) -> CheckRoomJoinResponse:
     """Pre-flight admission check before downloading model weights or joining a room."""
     allowed, msg = await _verify_cloud_room_join_permission(
         room_id=request.room_id,
@@ -5070,7 +5081,9 @@ async def _stop_node_unlocked() -> NodeStatusResponse:
 
 
 @app.get("/peers", response_model=list[PeerNodeInfo])
-async def list_peers() -> list[PeerNodeInfo]:
+async def list_peers(
+    _ipc_auth: None = Depends(verify_local_ipc_token),
+) -> list[PeerNodeInfo]:
     """Return the list of direct P2P peers currently known to this node."""
     return runtime.peers
 

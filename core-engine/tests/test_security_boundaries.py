@@ -480,3 +480,172 @@ def test_status_redacts_session_token_without_valid_ipc_token(
         ).json()["session_token"]
         == "sk-shard-secret-bearer-token"
     )
+
+
+def test_ipc_token_enforcement_on_check_join_and_list_peers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #114: POST /rooms/check-join and GET /peers enforce SHARDAI_LOCAL_IPC_TOKEN when set."""
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "true")
+    monkeypatch.setattr(
+        runtime,
+        "peers",
+        [
+            PeerNodeInfo(
+                peer_id="peer-1",
+                ip_address="198.51.100.10",
+                port=49152,
+                shard_layer_start=16,
+                shard_layer_end=31,
+                p2p_endpoint_id="peer-endpoint-1",
+                p2p_ticket="peer-ticket-1",
+            )
+        ],
+    )
+    check_join_payload = {
+        "room_id": "public",
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "network_mode": "lan",
+    }
+
+    # 1. Unset SHARDAI_LOCAL_IPC_TOKEN: both endpoints succeed without X-ShardAi-Local-Token
+    unprotected_join = client.post("/rooms/check-join", json=check_join_payload)
+    assert unprotected_join.status_code == 200
+    assert unprotected_join.json()["allowed"] is True
+
+    unprotected_peers = client.get("/peers")
+    assert unprotected_peers.status_code == 200
+    assert len(unprotected_peers.json()) == 1
+    assert unprotected_peers.json()[0]["p2p_ticket"] == "peer-ticket-1"
+
+    # 2. Set SHARDAI_LOCAL_IPC_TOKEN: unauthenticated or wrong-header calls return 401
+    monkeypatch.setenv("SHARDAI_LOCAL_IPC_TOKEN", "ipc-route-secret-114")
+
+    assert client.post("/rooms/check-join", json=check_join_payload).status_code == 401
+    assert (
+        client.post(
+            "/rooms/check-join",
+            headers={"X-ShardAi-Local-Token": "wrong-token"},
+            json=check_join_payload,
+        ).status_code
+        == 401
+    )
+    assert client.get("/peers").status_code == 401
+    assert (
+        client.get(
+            "/peers", headers={"X-ShardAi-Local-Token": "wrong-token"}
+        ).status_code
+        == 401
+    )
+
+    # 3. Valid X-ShardAi-Local-Token succeeds on both endpoints
+    valid_headers = {"X-ShardAi-Local-Token": "ipc-route-secret-114"}
+    auth_join = client.post(
+        "/rooms/check-join", headers=valid_headers, json=check_join_payload
+    )
+    assert auth_join.status_code == 200
+    assert auth_join.json()["allowed"] is True
+
+    auth_peers = client.get("/peers", headers=valid_headers)
+    assert auth_peers.status_code == 200
+    assert len(auth_peers.json()) == 1
+    assert auth_peers.json()[0]["peer_id"] == "peer-1"
+    assert auth_peers.json()[0]["p2p_ticket"] == "peer-ticket-1"
+
+
+def test_status_redacts_sensitive_metadata_when_unauthenticated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #114: GET /status redacts peers, paths, IPs, endpoint IDs, and private/unlisted room_id."""
+    monkeypatch.setattr(runtime, "state", NodeState.RUNNING)
+    monkeypatch.setattr(runtime, "node_id", "node-114-redaction")
+    monkeypatch.setattr(runtime, "model_id", "Qwen/Qwen2.5-7B-Instruct")
+    monkeypatch.setattr(runtime, "model_path", "/Users/alice/models/qwen.gguf")
+    monkeypatch.setattr(runtime, "mmproj_path", "/Users/alice/models/mmproj.gguf")
+    monkeypatch.setattr(runtime, "public_ip", "203.0.113.42")
+    monkeypatch.setattr(runtime, "session_token", "sk-shard-secret-114")
+    monkeypatch.setattr(runtime, "room_id", "secret-room-114")
+    monkeypatch.setattr(runtime, "is_private", True)
+    monkeypatch.setattr(runtime, "is_unlisted", False)
+    monkeypatch.setattr(
+        type(runtime.quic_transport),
+        "endpoint_id",
+        property(lambda _self: "iroh-local-ep-114"),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "peers",
+        [
+            PeerNodeInfo(
+                peer_id="peer-114",
+                ip_address="198.51.100.77",
+                port=49155,
+                shard_layer_start=16,
+                shard_layer_end=31,
+                p2p_endpoint_id="peer-iroh-ep-114",
+                p2p_ticket="peer-secret-ticket-114",
+            )
+        ],
+    )
+
+    # 1. With SHARDAI_LOCAL_IPC_TOKEN unset, full metadata is returned
+    unprotected = client.get("/status")
+    assert unprotected.status_code == 200
+    unprotected_json = unprotected.json()
+    assert unprotected_json["session_token"] == "sk-shard-secret-114"
+    assert len(unprotected_json["peers"]) == 1
+    assert unprotected_json["room_id"] == "secret-room-114"
+    assert unprotected_json["model_path"] == "/Users/alice/models/qwen.gguf"
+    assert unprotected_json["mmproj_path"] == "/Users/alice/models/mmproj.gguf"
+    assert unprotected_json["public_ip"] == "203.0.113.42"
+    assert unprotected_json["p2p_endpoint_id"] == "iroh-local-ep-114"
+
+    # 2. With SHARDAI_LOCAL_IPC_TOKEN set, unauthenticated /status redacts sensitive fields
+    monkeypatch.setenv("SHARDAI_LOCAL_IPC_TOKEN", "ipc-status-secret-114")
+
+    for headers in ({}, {"X-ShardAi-Local-Token": "wrong-token"}):
+        redacted = client.get("/status", headers=headers)
+        assert redacted.status_code == 200
+        body = redacted.json()
+        assert body["state"] == "RUNNING"
+        assert body["node_id"] == "node-114-redaction"
+        assert body["connected_peers_count"] == 1
+        assert body["session_token"] is None
+        assert body["peers"] == []
+        assert body["room_id"] is None
+        assert body["model_path"] is None
+        assert body["mmproj_path"] is None
+        assert body["public_ip"] is None
+        assert body["p2p_endpoint_id"] is None
+
+    # Unlisted room_id is also redacted when unauthenticated
+    monkeypatch.setattr(runtime, "is_private", False)
+    monkeypatch.setattr(runtime, "is_unlisted", True)
+    assert client.get("/status").json()["room_id"] is None
+
+    # Public/listed room_id is preserved when unauthenticated
+    monkeypatch.setattr(runtime, "is_unlisted", False)
+    monkeypatch.setattr(runtime, "room_id", "public-room-114")
+    public_redacted = client.get("/status").json()
+    assert public_redacted["room_id"] == "public-room-114"
+    assert public_redacted["peers"] == []
+    assert public_redacted["session_token"] is None
+
+    # 3. Valid X-ShardAi-Local-Token restores all metadata
+    monkeypatch.setattr(runtime, "is_private", True)
+    monkeypatch.setattr(runtime, "room_id", "secret-room-114")
+    authed = client.get(
+        "/status", headers={"X-ShardAi-Local-Token": "ipc-status-secret-114"}
+    )
+    assert authed.status_code == 200
+    authed_json = authed.json()
+    assert authed_json["session_token"] == "sk-shard-secret-114"
+    assert len(authed_json["peers"]) == 1
+    assert authed_json["peers"][0]["p2p_ticket"] == "peer-secret-ticket-114"
+    assert authed_json["peers"][0]["p2p_endpoint_id"] == "peer-iroh-ep-114"
+    assert authed_json["peers"][0]["ip_address"] == "198.51.100.77"
+    assert authed_json["room_id"] == "secret-room-114"
+    assert authed_json["model_path"] == "/Users/alice/models/qwen.gguf"
+    assert authed_json["mmproj_path"] == "/Users/alice/models/mmproj.gguf"
+    assert authed_json["public_ip"] == "203.0.113.42"
+    assert authed_json["p2p_endpoint_id"] == "iroh-local-ep-114"
