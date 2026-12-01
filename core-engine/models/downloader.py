@@ -3152,7 +3152,104 @@ class ModelDownloader:
 
             self._resolved_mmproj_paths[cleaned_id] = resolved_local_mmproj
             part_paths, _ = resolve_split_gguf_part_paths(local_path)
-            size_bytes = sum(p.resolve().stat().st_size for p in part_paths)
+            partial_parts = [p for p in part_paths if is_partial_gguf_shard(p)]
+            if partial_parts:
+                if shard_layer_start is None or shard_layer_end is None:
+                    raise ValueError(
+                        f"Local GGUF '{local_path.name}' is a partial layer shard; "
+                        "full weights are required."
+                    )
+                from models.gguf_shard_loader import (
+                    SUPPORTED_GGUF_ARCHITECTURES,
+                    compute_gguf_shard_byte_ranges,
+                    read_gguf_header_and_tensors,
+                    validate_gguf_shard_manifest_coverage,
+                )
+
+                try:
+                    local_index = await asyncio.to_thread(read_gguf_header_and_tensors, local_path)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Failed to read local partial GGUF header for '{local_path.name}': {exc}"
+                    ) from exc
+
+                arch = str(local_index.metadata.get("general.architecture") or "").strip().lower()
+                if arch not in SUPPORTED_GGUF_ARCHITECTURES:
+                    raise ValueError(
+                        f"Local partial GGUF '{local_path.name}' uses unsupported architecture "
+                        f"'{arch}' for partial layer sharding; full weights are required."
+                    )
+
+                try:
+                    required_by_part, actual_layers, is_full_model = await asyncio.to_thread(
+                        compute_gguf_shard_byte_ranges,
+                        local_index,
+                        int(shard_layer_start),
+                        int(shard_layer_end),
+                        min_prefix_bytes=FINGERPRINT_HEAD_BYTES,
+                    )
+                except Exception as exc:
+                    raise ValueError(
+                        f"Failed to compute required byte ranges for local partial GGUF "
+                        f"'{local_path.name}': {exc}"
+                    ) from exc
+
+                if is_full_model:
+                    raise ValueError(
+                        f"Local GGUF '{local_path.name}' is a partial layer shard; full weights "
+                        f"are required for Solo full-model execution (layers 0..{actual_layers - 1})."
+                    )
+
+                try:
+                    await asyncio.to_thread(
+                        validate_gguf_shard_manifest_coverage,
+                        local_index,
+                        int(shard_layer_start),
+                        int(shard_layer_end),
+                    )
+                except RuntimeError as exc:
+                    raise ValueError(str(exc)) from exc
+
+                part1_path = part_paths[0]
+                if is_partial_gguf_shard(part1_path):
+                    part1_manifest = await asyncio.to_thread(_load_shard_manifest, part1_path)
+                    if part1_manifest is None:
+                        raise ValueError(
+                            f"Local partial GGUF shard '{part1_path.name}' has a missing or "
+                            "corrupted shard manifest."
+                        )
+                    part1_size = part1_path.resolve().stat().st_size
+                    if part1_size != part1_manifest[0]:
+                        raise ValueError(
+                            f"Local partial GGUF shard '{part1_path.name}' size ({part1_size}) "
+                            f"does not match shard manifest total_size ({part1_manifest[0]})."
+                        )
+                    prefix_end = min(
+                        part1_size,
+                        max(FINGERPRINT_HEAD_BYTES, int(local_index.data_offset)),
+                    )
+                    if prefix_end > 0:
+                        missing_prefix = missing_byte_intervals(
+                            [(0, prefix_end)], part1_manifest[2]
+                        )
+                        if missing_prefix:
+                            raise ValueError(
+                                f"Local partial GGUF shard '{part1_path.name}' is missing "
+                                f"required header/fingerprint prefix bytes {missing_prefix}."
+                            )
+
+                c_start = max(0, min(int(shard_layer_start), actual_layers - 1))
+                c_end = max(c_start, min(int(shard_layer_end), actual_layers - 1))
+                size_bytes = sum(
+                    sum_byte_intervals(required_by_part.get(p, [])) for p in part_paths
+                )
+                ready_message = (
+                    f"Local partial GGUF shard ready ({local_path.name} "
+                    f"[layers {c_start}..{c_end}])."
+                )
+            else:
+                size_bytes = sum(p.resolve().stat().st_size for p in part_paths)
+                ready_message = f"Local GGUF ready ({local_path.name})."
             _emit(
                 DownloadProgressEvent(
                     model_id=model_id,
@@ -3164,7 +3261,7 @@ class ModelDownloader:
                     mmproj_path=(
                         str(resolved_local_mmproj) if resolved_local_mmproj is not None else None
                     ),
-                    message=f"Local GGUF ready ({local_path.name}).",
+                    message=ready_message,
                 )
             )
             return DownloadedModelArtifacts(

@@ -50,9 +50,11 @@ from models.downloader import (
     ModelDownloader,
     compute_model_fingerprint,
     is_offline_mode,
+    is_partial_gguf_shard,
     is_valid_gguf_file,
     normalize_hf_repo_id,
     read_hf_config_summary,
+    resolve_split_gguf_part_paths,
     sanitize_catalog_entries,
     sanitize_catalog_entry,
 )
@@ -4487,6 +4489,54 @@ async def _release_runtime_resources(target_state: NodeState) -> None:
         runtime.state = target_state
 
 
+def _path_has_partial_gguf_shard(model_path: Path) -> bool:
+    """Return True if `model_path` is a `.gguf` (single or split) with any partial shard manifest."""
+    if not model_path.is_file() or model_path.suffix.lower() != ".gguf":
+        return False
+    try:
+        part_paths, _ = resolve_split_gguf_part_paths(model_path)
+    except Exception:
+        part_paths = [model_path]
+    return any(is_partial_gguf_shard(part_path) for part_path in part_paths)
+
+
+async def _download_model_with_http_errors(
+    request: StartNodeRequest,
+    *,
+    shard_layer_start: int | None,
+    shard_layer_end: int | None,
+) -> Path:
+    """Resolve/download model weights and translate `LOCAL_FILE` errors into HTTP statuses."""
+    try:
+        return await runtime.model_downloader.ensure_model_downloaded(
+            request.model_id,
+            shard_layer_start=shard_layer_start,
+            shard_layer_end=shard_layer_end,
+            source_type=request.source_type.value,
+            filename=request.filename,
+            mmproj_filename=request.mmproj_filename,
+        )
+    except PermissionError as perm_exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(perm_exc),
+        ) from perm_exc
+    except FileNotFoundError as not_found_exc:
+        if request.source_type == ModelSourceType.LOCAL_FILE:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(not_found_exc),
+            ) from not_found_exc
+        raise
+    except ValueError as val_exc:
+        if request.source_type == ModelSourceType.LOCAL_FILE:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(val_exc),
+            ) from val_exc
+        raise
+
+
 async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
     """Execute node startup while caller holds `runtime.get_lifecycle_lock()`."""
     if runtime.state != NodeState.STOPPED:
@@ -4827,34 +4877,13 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 )
 
         # 4. Download/resolve ONLY the Cloud-assigned shard layers [target_start..target_end]
-        try:
-            local_model_path = await runtime.model_downloader.ensure_model_downloaded(
-                request.model_id,
-                shard_layer_start=target_start,
-                shard_layer_end=target_end,
-                source_type=request.source_type.value,
-                filename=request.filename,
-                mmproj_filename=request.mmproj_filename,
-            )
-        except PermissionError as perm_exc:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=str(perm_exc),
-            ) from perm_exc
-        except FileNotFoundError as not_found_exc:
-            if request.source_type == ModelSourceType.LOCAL_FILE:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=str(not_found_exc),
-                ) from not_found_exc
-            raise
-        except ValueError as val_exc:
-            if request.source_type == ModelSourceType.LOCAL_FILE:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=str(val_exc),
-                ) from val_exc
-            raise
+        downloaded_start = target_start
+        downloaded_end = target_end
+        local_model_path = await _download_model_with_http_errors(
+            request,
+            shard_layer_start=target_start,
+            shard_layer_end=target_end,
+        )
         model_fingerprint: str = await asyncio.to_thread(
             compute_model_fingerprint, local_model_path
         )
@@ -4963,6 +4992,20 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                     request.shard_layer_end = final_end
             except Exception as fp_exc:
                 logger.debug("Optional post-download tracker sync skipped: %s", fp_exc)
+
+        is_solo_full_model = final_start == 0 and final_end >= (final_total_layers - 1)
+        needs_full_weights = ssd_offload_active or is_solo_full_model
+        bounds_changed = final_start != downloaded_start or final_end != downloaded_end
+        has_partial_shard = _path_has_partial_gguf_shard(local_model_path)
+        if (has_partial_shard and (bounds_changed or needs_full_weights)) or (
+            local_model_path.is_dir()
+            and (final_start < downloaded_start or final_end > downloaded_end)
+        ):
+            local_model_path = await _download_model_with_http_errors(
+                request,
+                shard_layer_start=None if needs_full_weights else final_start,
+                shard_layer_end=None if needs_full_weights else final_end,
+            )
 
         final_est_ram = min(
             request.max_ram_mb,

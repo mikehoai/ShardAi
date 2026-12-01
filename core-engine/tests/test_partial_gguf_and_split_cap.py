@@ -12,11 +12,13 @@ import httpx
 import pytest
 import torch  # type: ignore[import-not-found]
 
+import main as main_module
 from main import _allocate_swarm_layer_range, app, runtime
 import models.downloader as downloader_module
 from models.downloader import (
     DownloadProgressEvent,
     ModelDownloader,
+    _save_shard_manifest,
     compute_model_fingerprint,
     is_complete_gguf_file,
     is_partial_gguf_shard,
@@ -25,9 +27,12 @@ from models.downloader import (
 )
 from models.gguf_shard_loader import (
     GgufSimpleKVCache,
+    _read_tensor_raw_u8,
     load_gguf_pytorch_shard,
+    read_gguf_header_and_tensors,
 )
 from models.shard_runner import ShardModelRunner
+from shard_engine.memory_manager import LayerAllocationPlan
 from shard_engine.schemas import NodeState, PeerNodeInfo, PeerRole
 from shard_engine.tracker_client import SignalingTrackerClient
 from tests.test_split_gguf_support import (
@@ -457,3 +462,580 @@ async def test_http_range_falls_back_cleanly_when_server_returns_200_full_body(
     )
     assert is_complete_gguf_file(out, min_bytes=4096) is True
     assert out.read_bytes() == full_bytes
+
+
+@pytest.mark.asyncio
+async def test_partial_gguf_loader_and_raw_reader_reject_missing_or_corrupt_manifests_and_allow_valid_tail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loader & `_read_tensor_raw_u8` reject missing intervals/corrupt manifests while allowing valid Tail shards."""
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "false")
+    monkeypatch.setattr(downloader_module, "MIN_ONLINE_GGUF_BYTES", 4096)
+    monkeypatch.setattr(downloader_module, "FINGERPRINT_HEAD_BYTES", 8192)
+    monkeypatch.setattr(downloader_module, "_INITIAL_GGUF_HEADER_PROBE_BYTES", 8192)
+    monkeypatch.setattr(downloader_module, "_INITIAL_SPLIT_HEADER_PROBE_BYTES", 8192)
+    monkeypatch.setattr(
+        downloader_module,
+        "_resolve_hostname_ips",
+        lambda _host, _port: ["93.184.216.34"],
+    )
+
+    import models.gguf_shard_loader as loader_mod
+
+    orig_compute = loader_mod.compute_gguf_shard_byte_ranges
+    monkeypatch.setattr(
+        loader_mod,
+        "compute_gguf_shard_byte_ranges",
+        lambda *a, **kw: orig_compute(*a, **{**kw, "merge_gap_bytes": 256}),
+    )
+
+    src_dir = tmp_path / "src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    ref_single, split_parts, _cfg = _build_tiny_qwen2_single_and_split(src_dir)
+
+    # 1. Single-file partial shard covering ONLY layers 0..1
+    single_url = "https://cdn.example.test/models/single-guard.gguf"
+    single_transport, _ = _make_range_server({"/models/single-guard.gguf": ref_single.read_bytes()})
+    dl_single = ModelDownloader(
+        cache_dir=tmp_path / "s_cache",
+        models_dir=tmp_path / "s_models",
+        catalog_cache_path=tmp_path / "s_cat.json",
+        http_transport=single_transport,
+    )
+    single_partial = await dl_single.ensure_model_downloaded(
+        single_url,
+        source_type="direct_url",
+        shard_layer_start=0,
+        shard_layer_end=1,
+    )
+    assert is_partial_gguf_shard(single_partial) is True
+
+    with pytest.raises(RuntimeError, match="missing required byte intervals"):
+        load_gguf_pytorch_shard(single_partial, shard_layer_start=2, shard_layer_end=3, device="cpu")
+
+    single_index = read_gguf_header_and_tensors(single_partial)
+    with single_partial.open("rb") as fh:
+        with pytest.raises(RuntimeError, match="missing required byte intervals"):
+            _read_tensor_raw_u8(fh, single_index, single_index.tensors["blk.2.attn_q.weight"])
+
+    # Corrupted manifest JSON & size-mismatched manifest both fail fast
+    manifest_file = shard_manifest_path(single_partial)
+    orig_manifest_text = manifest_file.read_text(encoding="utf-8")
+    manifest_file.write_text("{corrupt-json", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="missing or corrupted shard manifest"):
+        load_gguf_pytorch_shard(single_partial, shard_layer_start=0, shard_layer_end=1, device="cpu")
+    with single_partial.open("rb") as fh:
+        with pytest.raises(RuntimeError, match="missing or corrupted shard manifest"):
+            _read_tensor_raw_u8(fh, single_index, single_index.tensors["blk.0.attn_q.weight"])
+
+    parsed_manifest = json.loads(orig_manifest_text)
+    parsed_manifest["total_size"] = parsed_manifest["total_size"] + 123
+    manifest_file.write_text(json.dumps(parsed_manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="does not match shard manifest total_size"):
+        load_gguf_pytorch_shard(single_partial, shard_layer_start=0, shard_layer_end=1, device="cpu")
+
+    # 2. Split multi-part partial shard covering Tail layers 2..3 (part 1 holds token_embd.weight)
+    split_transport, _ = _make_range_server({p.name: p.read_bytes() for p in split_parts})
+    dl_split = ModelDownloader(
+        cache_dir=tmp_path / "m_cache",
+        models_dir=tmp_path / "m_models",
+        catalog_cache_path=tmp_path / "m_cat.json",
+        http_transport=split_transport,
+    )
+    split_part1 = await dl_split.ensure_model_downloaded(
+        "custom-org/Tiny-Split-Guard",
+        source_type="huggingface",
+        filename=split_parts[0].name,
+        shard_layer_start=2,
+        shard_layer_end=3,
+    )
+    resolved_split_parts, is_split = downloader_module.resolve_split_gguf_part_paths(split_part1)
+    assert is_split is True
+    assert "token_embd.weight" in read_gguf_header_and_tensors(resolved_split_parts[0]).tensors
+    assert "output.weight" in read_gguf_header_and_tensors(resolved_split_parts[-1]).tensors
+
+    # Valid Tail shard succeeds WITHOUT requiring part 1's token_embd.weight
+    tail_shard = load_gguf_pytorch_shard(
+        split_part1, shard_layer_start=2, shard_layer_end=3, device="cpu"
+    )
+    try:
+        assert len(tail_shard.layers) == 2
+        assert tail_shard.lm_head is not None
+    finally:
+        tail_shard.close()
+
+    # Un-downloaded Head layers & direct _read_tensor_raw_u8 on un-downloaded split tensor fail
+    with pytest.raises(RuntimeError, match="missing required byte intervals"):
+        load_gguf_pytorch_shard(split_part1, shard_layer_start=0, shard_layer_end=1, device="cpu")
+
+    split_index = read_gguf_header_and_tensors(split_part1)
+    blk0_info = split_index.tensors["blk.0.attn_q.weight"]
+    blk0_part = blk0_info.file_path or split_index.path
+    with blk0_part.open("rb") as fh:
+        with pytest.raises(RuntimeError, match="missing required byte intervals"):
+            _read_tensor_raw_u8(fh, split_index, blk0_info)
+
+    # Size-mismatched manifest on split part 2 (holds blk.2.*) fails Tail validation
+    part2_manifest = shard_manifest_path(resolved_split_parts[1])
+    part2_data = json.loads(part2_manifest.read_text(encoding="utf-8"))
+    part2_data["total_size"] = part2_data["total_size"] + 64
+    part2_manifest.write_text(json.dumps(part2_data), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="does not match shard manifest total_size"):
+        load_gguf_pytorch_shard(split_part1, shard_layer_start=2, shard_layer_end=3, device="cpu")
+
+
+@pytest.mark.asyncio
+async def test_shard_runner_rejects_partial_ggufs_including_small_and_split_parts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ShardModelRunner` rejects partial GGUFs across PyTorch multi-node and Solo/llama_cpp (even <= 1 MiB)."""
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "false")
+    monkeypatch.setattr(downloader_module, "MIN_ONLINE_GGUF_BYTES", 4096)
+    monkeypatch.setattr(downloader_module, "FINGERPRINT_HEAD_BYTES", 8192)
+    monkeypatch.setattr(downloader_module, "_INITIAL_GGUF_HEADER_PROBE_BYTES", 8192)
+    monkeypatch.setattr(
+        ShardModelRunner,
+        "_init_llama_cpp",
+        lambda self, p, n: setattr(self, "_native_handle", object()),
+    )
+
+    import models.gguf_shard_loader as loader_mod
+
+    orig_compute = loader_mod.compute_gguf_shard_byte_ranges
+    monkeypatch.setattr(
+        loader_mod,
+        "compute_gguf_shard_byte_ranges",
+        lambda *a, **kw: orig_compute(*a, **{**kw, "merge_gap_bytes": 256}),
+    )
+
+    src_dir = tmp_path / "runner_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    ref_single, split_parts, _cfg = _build_tiny_qwen2_single_and_split(src_dir)
+    assert ref_single.stat().st_size <= 1_048_576
+
+    transport, _ = _make_range_server({"/models/small-partial.gguf": ref_single.read_bytes()})
+    dl = ModelDownloader(
+        cache_dir=tmp_path / "r_cache",
+        models_dir=tmp_path / "r_models",
+        catalog_cache_path=tmp_path / "r_cat.json",
+        http_transport=transport,
+    )
+    partial_single = await dl.ensure_model_downloaded(
+        "https://cdn.example.test/models/small-partial.gguf",
+        source_type="direct_url",
+        shard_layer_start=0,
+        shard_layer_end=1,
+    )
+    assert partial_single.stat().st_size <= 1_048_576
+
+    # Multi-node PyTorch refuses un-downloaded layers
+    with pytest.raises(RuntimeError, match="missing required byte intervals"):
+        ShardModelRunner(
+            model_path=str(partial_single),
+            shard_layer_start=2,
+            shard_layer_end=3,
+            total_layers=4,
+        )
+
+    # Solo full-model refuses <= 1 MiB partial shard
+    with pytest.raises(RuntimeError, match="partial layer shard"):
+        ShardModelRunner(
+            model_path=str(partial_single),
+            shard_layer_start=0,
+            shard_layer_end=3,
+            total_layers=4,
+        )
+
+    # Split multi-part where part 1 is complete, ONLY part 2 is partial -> Solo runner rejects
+    part2_path = split_parts[1]
+    _save_shard_manifest(
+        part2_path,
+        total_size=part2_path.stat().st_size,
+        etag='"p2"',
+        intervals=[(0, 64)],
+    )
+    assert is_partial_gguf_shard(split_parts[0]) is False
+    assert is_partial_gguf_shard(part2_path) is True
+    with pytest.raises(RuntimeError, match="partial layer shard"):
+        ShardModelRunner(
+            model_path=str(split_parts[0]),
+            shard_layer_start=0,
+            shard_layer_end=3,
+            total_layers=4,
+        )
+
+
+@pytest.mark.asyncio
+async def test_local_file_downloader_validates_partial_gguf_shards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ensure_model_artifacts_downloaded(..., source_type='local_file')` validates partial GGUF manifests."""
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "false")
+    monkeypatch.setattr(downloader_module, "MIN_ONLINE_GGUF_BYTES", 4096)
+    monkeypatch.setattr(downloader_module, "FINGERPRINT_HEAD_BYTES", 8192)
+    monkeypatch.setattr(downloader_module, "_INITIAL_GGUF_HEADER_PROBE_BYTES", 8192)
+
+    import models.gguf_shard_loader as loader_mod
+
+    orig_compute = loader_mod.compute_gguf_shard_byte_ranges
+    monkeypatch.setattr(
+        loader_mod,
+        "compute_gguf_shard_byte_ranges",
+        lambda *a, **kw: orig_compute(*a, **{**kw, "merge_gap_bytes": 256}),
+    )
+
+    src_dir = tmp_path / "local_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    ref_single, _, _ = _build_tiny_qwen2_single_and_split(src_dir)
+
+    dl = ModelDownloader(
+        cache_dir=tmp_path / "l_cache",
+        models_dir=tmp_path / "l_models",
+        catalog_cache_path=tmp_path / "l_cat.json",
+        http_transport=_make_range_server({"/models/local.gguf": ref_single.read_bytes()})[0],
+        allowed_local_dirs=[tmp_path],
+    )
+    partial_local = await dl.ensure_model_downloaded(
+        "https://cdn.example.test/models/local.gguf",
+        source_type="direct_url",
+        shard_layer_start=0,
+        shard_layer_end=1,
+    )
+
+    # Full-model or None bounds rejected
+    with pytest.raises(ValueError, match="partial layer shard"):
+        await dl.ensure_model_artifacts_downloaded(str(partial_local), source_type="local_file")
+    with pytest.raises(ValueError, match="partial layer shard"):
+        await dl.ensure_model_artifacts_downloaded(
+            str(partial_local),
+            source_type="local_file",
+            shard_layer_start=0,
+            shard_layer_end=3,
+        )
+
+    # Un-downloaded layer range rejected
+    with pytest.raises(ValueError, match="missing required byte intervals"):
+        await dl.ensure_model_artifacts_downloaded(
+            str(partial_local),
+            source_type="local_file",
+            shard_layer_start=2,
+            shard_layer_end=3,
+        )
+
+    # Matching multi-node layers succeed with accurate verified byte counts
+    events: list[DownloadProgressEvent] = []
+    artifacts = await dl.ensure_model_artifacts_downloaded(
+        str(partial_local),
+        source_type="local_file",
+        shard_layer_start=0,
+        shard_layer_end=1,
+        on_event=events.append,
+    )
+    assert artifacts.model_path == partial_local
+    assert "Local partial GGUF shard ready" in events[-1].message
+    assert "[layers 0..1]" in events[-1].message
+    assert 0 < events[-1].downloaded_bytes < partial_local.stat().st_size
+
+    # Missing part-1 prefix rejected even if tensor payload range is listed
+    local_idx = read_gguf_header_and_tensors(partial_local)
+    _save_shard_manifest(
+        partial_local,
+        total_size=partial_local.stat().st_size,
+        etag='"no-prefix"',
+        intervals=[(local_idx.data_offset, partial_local.stat().st_size)],
+    )
+    with pytest.raises(ValueError, match="missing required header/fingerprint prefix"):
+        await dl.ensure_model_artifacts_downloaded(
+            str(partial_local),
+            source_type="local_file",
+            shard_layer_start=0,
+            shard_layer_end=1,
+        )
+
+
+@pytest.mark.asyncio
+async def test_start_node_gap_fills_partial_gguf_on_post_assignment_shift_and_ssd_offload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/start-node` gap-fills partial GGUF shards after Step 5 layer shift and Solo/SSD expansion."""
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "false")
+    monkeypatch.setenv("SHARDAI_ENABLE_TRACKER", "true")
+    monkeypatch.setattr(downloader_module, "MIN_ONLINE_GGUF_BYTES", 4096)
+    monkeypatch.setattr(downloader_module, "FINGERPRINT_HEAD_BYTES", 8192)
+    monkeypatch.setattr(downloader_module, "_INITIAL_GGUF_HEADER_PROBE_BYTES", 8192)
+    monkeypatch.setattr(
+        downloader_module,
+        "_resolve_hostname_ips",
+        lambda _host, _port: ["93.184.216.34"],
+    )
+
+    import models.gguf_shard_loader as loader_mod
+
+    orig_compute = loader_mod.compute_gguf_shard_byte_ranges
+    monkeypatch.setattr(
+        loader_mod,
+        "compute_gguf_shard_byte_ranges",
+        lambda *a, **kw: orig_compute(*a, **{**kw, "merge_gap_bytes": 256}),
+    )
+
+    src_dir = tmp_path / "start_node_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    ref_single, _, _ = _build_tiny_qwen2_single_and_split(src_dir)
+    full_bytes = ref_single.read_bytes()
+
+    # Case A: Step 5 Cloud post_assignment shifts (0..1) -> (2..3) on a partial GGUF shard
+    transport_a, transfers_a = _make_range_server({"/models/shift-qwen2.gguf": full_bytes})
+    dl_a = ModelDownloader(
+        cache_dir=tmp_path / "a_cache",
+        models_dir=tmp_path / "a_models",
+        catalog_cache_path=tmp_path / "a_cat.json",
+        http_transport=transport_a,
+    )
+    runtime.model_downloader = dl_a
+
+    announce_calls_a = 0
+
+    def _tracker_shift_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal announce_calls_a
+        if request.url.path.endswith("/announce"):
+            announce_calls_a += 1
+            if announce_calls_a == 1:
+                return httpx.Response(
+                    status_code=200,
+                    json={
+                        "assigned_start_layer": 0,
+                        "assigned_end_layer": 1,
+                        "role": "primary",
+                        "peers": [],
+                    },
+                )
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "assigned_start_layer": 2,
+                    "assigned_end_layer": 3,
+                    "role": "backup",
+                    "peers": [
+                        {
+                            "peer_id": "peer-head-01",
+                            "ip_address": "203.0.113.10",
+                            "port": 49152,
+                            "shard_layer_start": 0,
+                            "shard_layer_end": 1,
+                            "role": "primary",
+                            "room_id": "shift-room",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(status_code=200, json={"peers": []})
+
+    runtime.tracker_client = SignalingTrackerClient(
+        base_url="https://mock.tracker.local",
+        max_retries=1,
+        transport=httpx.MockTransport(_tracker_shift_handler),
+    )
+
+    res_a = client.post(
+        "/start-node",
+        json={
+            "node_id": "shift-node-1",
+            "model_id": "https://cdn.example.test/models/shift-qwen2.gguf",
+            "source_type": "direct_url",
+            "network_mode": "internet",
+            "room_id": "shift-room",
+            "backend": "pytorch",
+            "ram_gb": 16,
+            "p2p_listen_port": 49315,
+            "shard_layer_start": 0,
+            "shard_layer_end": 3,
+            "total_layers": 32,
+        },
+    )
+    assert res_a.status_code == 200, res_a.text
+    body_a = res_a.json()
+    assert body_a["shard_layer_start"] == 2
+    assert body_a["shard_layer_end"] == 3
+    assert announce_calls_a >= 2
+    assert len(transfers_a) >= 2
+    assert runtime.model_runner is not None
+    assert runtime.model_runner._is_real_pytorch is True
+    assert len(runtime.model_runner._layers) == 2
+    client.post("/stop-node")
+
+    # Case B: Step 5 activates ssd_offload_active / Solo full-model expansion on a partial GGUF (> 1 MiB)
+    ssd_full_bytes = full_bytes + (b"\x00" * max(0, 1_100_000 - len(full_bytes)))
+    transport_b, transfers_b = _make_range_server({"/models/ssd-qwen2.gguf": ssd_full_bytes})
+    dl_b = ModelDownloader(
+        cache_dir=tmp_path / "b_cache",
+        models_dir=tmp_path / "b_models",
+        catalog_cache_path=tmp_path / "b_cat.json",
+        http_transport=transport_b,
+    )
+    runtime.model_downloader = dl_b
+
+    # Simulate initial pre_plan believing model has 2 layers (0..1) while actual GGUF has 4 layers
+    # and RAM holds at most 2 layers, so Step 5 activates ssd_offload_active + full expansion 0..3.
+    orig_calc_layers = main_module.calculate_max_layers
+    calc_calls = 0
+
+    def _mock_calc_layers(*args: Any, **kwargs: Any) -> LayerAllocationPlan:
+        nonlocal calc_calls
+        calc_calls += 1
+        model_id_arg = str(kwargs.get("model_id") or (args[0] if args else "ssd-model"))
+        if calc_calls == 1:
+            return LayerAllocationPlan(
+                model_id=model_id_arg,
+                total_layers=4,
+                n_layers=2,
+                shard_layer_start=0,
+                shard_layer_end=1,
+                model_size_gb=1.0,
+                per_layer_mb=512.0,
+                estimated_ram_mb=1600,
+            )
+        plan = orig_calc_layers(*args, **kwargs)
+        return LayerAllocationPlan(
+            model_id=plan.model_id,
+            total_layers=plan.total_layers,
+            n_layers=plan.total_layers,
+            shard_layer_start=0,
+            shard_layer_end=plan.total_layers - 1,
+            model_size_gb=plan.model_size_gb,
+            per_layer_mb=plan.per_layer_mb,
+            estimated_ram_mb=plan.estimated_ram_mb,
+        )
+
+    monkeypatch.setattr(main_module, "calculate_max_layers", _mock_calc_layers)
+    monkeypatch.setattr(
+        ShardModelRunner,
+        "_init_llama_cpp",
+        lambda self, p, n: setattr(self, "_native_handle", object()),
+    )
+    # First cloud announce succeeds with 0..1; Step 5 triggers Solo/SSD full-model via post_assignment 0..3
+    announce_calls_b = 0
+
+    def _tracker_ssd_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal announce_calls_b
+        if request.url.path.endswith("/announce"):
+            announce_calls_b += 1
+            if announce_calls_b == 1:
+                return httpx.Response(
+                    status_code=200,
+                    json={
+                        "assigned_start_layer": 0,
+                        "assigned_end_layer": 1,
+                        "role": "primary",
+                        "peers": [],
+                    },
+                )
+            return httpx.Response(
+                status_code=200,
+                json={
+                    "assigned_start_layer": 0,
+                    "assigned_end_layer": 3,
+                    "role": "primary",
+                    "peers": [],
+                },
+            )
+        return httpx.Response(status_code=200, json={"peers": []})
+
+    runtime.tracker_client = SignalingTrackerClient(
+        base_url="https://mock.tracker.local",
+        max_retries=1,
+        transport=httpx.MockTransport(_tracker_ssd_handler),
+    )
+
+    # Also test OFFLINE_SOLO ssd_offload_active expansion directly by returning 2 total layers on pre_plan
+    calc_calls_solo = 0
+
+    def _mock_solo_ssd_calc(*args: Any, **kwargs: Any) -> LayerAllocationPlan:
+        nonlocal calc_calls_solo
+        calc_calls_solo += 1
+        model_id_arg = str(kwargs.get("model_id") or (args[0] if args else "ssd-model"))
+        if calc_calls_solo == 1:
+            return LayerAllocationPlan(
+                model_id=model_id_arg,
+                total_layers=2,
+                n_layers=1,
+                shard_layer_start=0,
+                shard_layer_end=0,
+                model_size_gb=1.0,
+                per_layer_mb=512.0,
+                estimated_ram_mb=1200,
+            )
+        return LayerAllocationPlan(
+            model_id=model_id_arg,
+            total_layers=4,
+            n_layers=2,
+            shard_layer_start=0,
+            shard_layer_end=1,
+            model_size_gb=1.0,
+            per_layer_mb=512.0,
+            estimated_ram_mb=1600,
+        )
+
+    # First verify Cloud post_assignment expansion to Solo full-model (0..3) gap-fills completely
+    res_b = client.post(
+        "/start-node",
+        json={
+            "node_id": "ssd-node-cloud",
+            "model_id": "https://cdn.example.test/models/ssd-qwen2.gguf",
+            "source_type": "direct_url",
+            "network_mode": "internet",
+            "room_id": "ssd-room-1",
+            "backend": "llama_cpp",
+            "ram_gb": 4,
+            "allow_ssd_offload": True,
+            "p2p_listen_port": 49316,
+            "shard_layer_start": 0,
+            "shard_layer_end": 1,
+            "total_layers": 4,
+        },
+    )
+    assert res_b.status_code == 200, res_b.text
+    ssd_model_path = Path(res_b.json()["model_path"])
+    assert is_partial_gguf_shard(ssd_model_path) is False
+    assert is_complete_gguf_file(ssd_model_path, min_bytes=4096) is True
+    assert ssd_model_path.read_bytes() == ssd_full_bytes
+    assert len(transfers_b) >= 2
+    client.post("/stop-node")
+
+    # Next verify OFFLINE_SOLO where Step 5 flips ssd_offload_active=True & expands to 0..3
+    ssd_model_path.unlink(missing_ok=True)
+    shard_manifest_path(ssd_model_path).unlink(missing_ok=True)
+    transfers_b.clear()
+    monkeypatch.setattr(main_module, "calculate_max_layers", _mock_solo_ssd_calc)
+    monkeypatch.setattr(main_module, "_scan_all_lan_beacons", lambda **_kw: _async_return([]))
+
+    res_solo = client.post(
+        "/start-node",
+        json={
+            "node_id": "ssd-node-solo",
+            "model_id": "https://cdn.example.test/models/ssd-qwen2.gguf",
+            "source_type": "direct_url",
+            "network_mode": "lan",
+            "room_id": "ssd-room-2",
+            "backend": "llama_cpp",
+            "ram_gb": 4,
+            "allow_ssd_offload": True,
+            "p2p_listen_port": 49316,
+            "shard_layer_start": 0,
+            "shard_layer_end": 0,
+            "total_layers": 2,
+        },
+    )
+    assert res_solo.status_code == 200, res_solo.text
+    assert res_solo.json()["shard_layer_start"] == 0
+    assert res_solo.json()["shard_layer_end"] == 3
+    assert is_partial_gguf_shard(ssd_model_path) is False
+    assert ssd_model_path.read_bytes() == ssd_full_bytes
+    client.post("/stop-node")
+
+
+async def _async_return(value: Any) -> Any:
+    return value

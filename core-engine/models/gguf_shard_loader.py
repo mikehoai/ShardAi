@@ -32,7 +32,12 @@ import torch  # type: ignore[import-not-found]
 import torch.nn as nn  # type: ignore[import-not-found]
 import torch.nn.functional as F  # type: ignore[import-not-found]
 
-from models.downloader import resolve_split_gguf_part_paths
+from models.downloader import (
+    _load_shard_manifest,
+    is_partial_gguf_shard,
+    missing_byte_intervals,
+    resolve_split_gguf_part_paths,
+)
 from models.ggml_native import (
     GGML_TENSOR_ALIGNMENT,
     NATIVE_QUANTIZED_GGML_TYPES,
@@ -1984,6 +1989,99 @@ def _build_model_config_from_gguf(index: GgufFileIndex) -> GgufModelConfig:
     )
 
 
+def _load_verified_partial_manifest_intervals(
+    part_path: Path,
+) -> list[tuple[int, int]] | None:
+    """Return verified present byte intervals if `part_path` is a partial shard, else `None`."""
+    if not is_partial_gguf_shard(part_path):
+        return None
+    manifest = _load_shard_manifest(part_path)
+    if manifest is None:
+        raise RuntimeError(
+            f"Partial GGUF shard '{part_path.name}' has a missing or corrupted shard manifest; "
+            "refusing to read potentially sparse weights."
+        )
+    expected_total_size, _etag, present_intervals = manifest
+    try:
+        actual_size = part_path.stat().st_size
+    except OSError as exc:
+        raise RuntimeError(
+            f"Partial GGUF shard '{part_path.name}' could not be stat'd for manifest "
+            f"verification: {exc}"
+        ) from exc
+    if actual_size != expected_total_size:
+        raise RuntimeError(
+            f"Partial GGUF shard '{part_path.name}' file size ({actual_size} bytes) does not "
+            f"match shard manifest total_size ({expected_total_size} bytes)."
+        )
+    return present_intervals
+
+
+def _assert_tensor_bytes_present(
+    part_path: Path,
+    t_info: GgufTensorInfo,
+    data_offset: int,
+    present_intervals: Sequence[tuple[int, int]] | None,
+) -> None:
+    """Raise `RuntimeError` if `t_info` overlaps any un-downloaded byte interval."""
+    if present_intervals is None or int(t_info.nbytes) <= 0:
+        return
+    byte_start = int(data_offset) + int(t_info.rel_offset)
+    byte_end = byte_start + int(t_info.nbytes)
+    missing = missing_byte_intervals([(byte_start, byte_end)], present_intervals)
+    if missing:
+        raise RuntimeError(
+            f"Partial GGUF shard '{part_path.name}' is missing required byte intervals "
+            f"{missing} for tensor '{t_info.name}' range ({byte_start}, {byte_end}); "
+            "refusing to dequantize sparse zero-hole weights."
+        )
+
+
+def validate_gguf_shard_manifest_coverage(
+    index: GgufFileIndex,
+    shard_layer_start: int,
+    shard_layer_end: int,
+) -> dict[Path, list[tuple[int, int]] | None]:
+    """Verify partial-shard manifests cover every tensor required by `[shard_layer_start..shard_layer_end]`."""
+    cfg = _build_model_config_from_gguf(index)
+    total_layers = cfg.num_hidden_layers
+    clamped_start = max(0, min(int(shard_layer_start), total_layers - 1))
+    clamped_end = max(clamped_start, min(int(shard_layer_end), total_layers - 1))
+    is_head = clamped_start == 0
+    is_tail = clamped_end >= (total_layers - 1)
+
+    required_tensors: list[GgufTensorInfo] = []
+    for idx in range(clamped_start, clamped_end + 1):
+        prefix = f"blk.{idx}."
+        for name, t_info in index.tensors.items():
+            if name.startswith(prefix):
+                required_tensors.append(t_info)
+
+    if (is_head or (is_tail and "output.weight" not in index.tensors)) and (
+        "token_embd.weight" in index.tensors
+    ):
+        required_tensors.append(index.tensors["token_embd.weight"])
+    if is_tail:
+        if "output_norm.weight" in index.tensors:
+            required_tensors.append(index.tensors["output_norm.weight"])
+        if "output.weight" in index.tensors:
+            required_tensors.append(index.tensors["output.weight"])
+
+    intervals_by_part: dict[Path, list[tuple[int, int]] | None] = {}
+    if not required_tensors:
+        intervals_by_part[index.path] = _load_verified_partial_manifest_intervals(index.path)
+        return intervals_by_part
+
+    for t_info in required_tensors:
+        part_path = t_info.file_path if t_info.file_path is not None else index.path
+        if part_path not in intervals_by_part:
+            intervals_by_part[part_path] = _load_verified_partial_manifest_intervals(part_path)
+        data_offset = t_info.data_offset if t_info.data_offset is not None else index.data_offset
+        _assert_tensor_bytes_present(part_path, t_info, data_offset, intervals_by_part[part_path])
+
+    return intervals_by_part
+
+
 def _resolve_tensor_stream_and_offset(
     handles: BinaryIO | Mapping[Path, BinaryIO],
     index: GgufFileIndex,
@@ -2007,6 +2105,13 @@ def _read_tensor_raw_u8(
 ) -> torch.Tensor:
     """Seek-read raw tensor bytes as a 32-byte-aligned 1D `torch.uint8` tensor."""
     stream, data_offset = _resolve_tensor_stream_and_offset(f, index, t_info)
+    part_path = t_info.file_path if t_info.file_path is not None else index.path
+    _assert_tensor_bytes_present(
+        part_path,
+        t_info,
+        data_offset,
+        _load_verified_partial_manifest_intervals(part_path),
+    )
     stream.seek(data_offset + t_info.rel_offset)
     nbytes = int(t_info.nbytes)
     if nbytes == 0:
@@ -2551,7 +2656,9 @@ def load_gguf_pytorch_shard(
         for name, t_info in index.tensors.items():
             if name.startswith(prefix):
                 _add_tensor_part(t_info)
-    if (is_head or is_tail) and "token_embd.weight" in index.tensors:
+    if (is_head or (is_tail and "output.weight" not in index.tensors)) and (
+        "token_embd.weight" in index.tensors
+    ):
         _add_tensor_part(index.tensors["token_embd.weight"])
     if is_tail:
         if "output_norm.weight" in index.tensors:
@@ -2560,6 +2667,10 @@ def load_gguf_pytorch_shard(
             _add_tensor_part(index.tensors["output.weight"])
     if not needed_part_paths:
         needed_part_paths.append(index.path)
+
+    validate_gguf_shard_manifest_coverage(index, clamped_start, clamped_end)
+    for part_path in needed_part_paths:
+        _load_verified_partial_manifest_intervals(part_path)
 
     kept_layers: list[GgufDecoderLayer] = []
     with ExitStack() as stack:
