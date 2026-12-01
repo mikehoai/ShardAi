@@ -2015,7 +2015,12 @@ describe("ShardAi Gateway & Network Rooms Lobby UI", () => {
     const chatRequests: Array<{
       url: string;
       authHeader: string | null;
-      body: { model: string; messages: Array<{ role: string; content: string }>; stream: boolean };
+      body: {
+        model: string;
+        messages: Array<{ role: string; content: string }>;
+        stream: boolean;
+        max_tokens?: number;
+      };
     }> = [];
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -2118,6 +2123,7 @@ describe("ShardAi Gateway & Network Rooms Lobby UI", () => {
           model: string;
           messages: Array<{ role: string; content: string }>;
           stream: boolean;
+          max_tokens?: number;
         };
         chatRequests.push({
           url,
@@ -2191,6 +2197,7 @@ describe("ShardAi Gateway & Network Rooms Lobby UI", () => {
     expect(chatRequests[0].body).toEqual({
       model: "Qwen/Qwen2.5-7B-Instruct",
       messages: [{ role: "user", content: "Ping model" }],
+      max_tokens: 2048,
       stream: true,
     });
 
@@ -2763,6 +2770,7 @@ describe("ShardAi Gateway & Network Rooms Lobby UI", () => {
     expect(sentPayloads[1]).toEqual({
       model: "model-b",
       messages: [{ role: "user", content: "Hello Model B" }],
+      max_tokens: 2048,
       stream: true,
     });
 

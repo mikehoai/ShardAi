@@ -385,6 +385,80 @@ function isSafeLinkUrl(rawUrl: string): boolean {
   );
 }
 
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const SAFE_DATA_VIDEO_RE = /^data:video\/(?:mp4|webm);base64,[A-Za-z0-9+/=\s]+$/i;
+
+export function classifySafeMediaEmbedUrl(
+  rawUrl: string,
+  altText: string = ""
+): "image" | "video" | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (SAFE_DATA_VIDEO_RE.test(trimmed)) {
+    return "video";
+  }
+  if (SAFE_DATA_IMAGE_RE.test(trimmed)) {
+    return "image";
+  }
+  const lowered = trimmed.toLowerCase();
+  if (lowered.startsWith("https://") || lowered.startsWith("http://")) {
+    const cleanPath = lowered.split("?", 1)[0].split("#", 1)[0];
+    if (
+      cleanPath.endsWith(".mp4") ||
+      cleanPath.endsWith(".webm") ||
+      cleanPath.endsWith(".mov") ||
+      cleanPath.endsWith(".m4v") ||
+      altText.toLowerCase().includes("generated video")
+    ) {
+      return "video";
+    }
+    return "image";
+  }
+  return null;
+}
+
+function triggerMediaDownload(url: string, defaultFilename: string): void {
+  if (typeof document === "undefined" || !document.body) {
+    return;
+  }
+  if (url.toLowerCase().startsWith("data:")) {
+    const commaIdx = url.indexOf(",");
+    if (commaIdx === -1) return;
+    const header = url.slice(0, commaIdx);
+    const b64 = url.slice(commaIdx + 1).replace(/\s+/g, "");
+    const mimeMatch = /^data:([^;]+)/i.exec(header);
+    const mime = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+    try {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let idx = 0; idx < bin.length; idx += 1) {
+        bytes[idx] = bin.charCodeAt(idx);
+      }
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+      const anchor = document.createElement("a");
+      anchor.href = blobUrl;
+      anchor.download = defaultFilename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch {
+      // Ignore malformed base64 download attempt
+    }
+    return;
+  }
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = defaultFilename;
+  anchor.target = "_blank";
+  anchor.rel = "noopener noreferrer";
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+}
+
 function findClosingInlineCode(text: string, openEnd: number, tickCount: number): number {
   let i = openEnd;
   while (i < text.length) {
@@ -557,6 +631,83 @@ function parseInline(text: string, keyPrefix = "in", depth = 0): React.ReactNode
       plainBuffer += text.slice(i, i + tickCount);
       i += tickCount;
       continue;
+    }
+
+    // Markdown embedded image or video ![alt](url)
+    if (ch === "!" && text[i + 1] === "[") {
+      const closeBracket = findMatchingBracket(text, i + 1);
+      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
+        const closeParen = findMatchingParen(text, closeBracket + 1);
+        if (closeParen !== -1) {
+          const alt = text.slice(i + 2, closeBracket).trim() || "Generated media";
+          const rawUrl = text.slice(closeBracket + 2, closeParen).trim();
+          const mediaKind = classifySafeMediaEmbedUrl(rawUrl, alt);
+          flushPlain();
+          if (mediaKind === "video") {
+            const key = nextKey();
+            nodes.push(
+              <span
+                key={key}
+                className="chat-md-media-card"
+                data-testid="chat-generated-video-card"
+              >
+                <video
+                  data-testid="chat-generated-video"
+                  src={rawUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  className="chat-md-generated-video"
+                  aria-label={alt}
+                />
+                <span className="chat-md-media-footer">
+                  <span className="chat-md-media-caption">{alt}</span>
+                  <button
+                    type="button"
+                    className="chat-md-media-download"
+                    data-testid="chat-media-download-btn"
+                    onClick={() => triggerMediaDownload(rawUrl, "shardai-video.mp4")}
+                  >
+                    Download MP4
+                  </button>
+                </span>
+              </span>
+            );
+          } else if (mediaKind === "image") {
+            const key = nextKey();
+            nodes.push(
+              <span
+                key={key}
+                className="chat-md-media-card"
+                data-testid="chat-generated-image-card"
+              >
+                <img
+                  data-testid="chat-generated-image"
+                  src={rawUrl}
+                  alt={alt}
+                  loading="lazy"
+                  className="chat-md-generated-image"
+                />
+                <span className="chat-md-media-footer">
+                  <span className="chat-md-media-caption">{alt}</span>
+                  <button
+                    type="button"
+                    className="chat-md-media-download"
+                    data-testid="chat-media-download-btn"
+                    onClick={() => triggerMediaDownload(rawUrl, "shardai-image.png")}
+                  >
+                    Download PNG
+                  </button>
+                </span>
+              </span>
+            );
+          } else {
+            nodes.push(text.slice(i, closeParen + 1));
+          }
+          i = closeParen + 1;
+          continue;
+        }
+      }
     }
 
     // Markdown link [label](url)

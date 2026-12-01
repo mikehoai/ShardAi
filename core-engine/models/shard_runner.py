@@ -19,25 +19,52 @@ import gc
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import struct
 import threading
 import time
 from typing import Any
 
+from models.chat_normalizer import (
+    UNIVERSAL_NATIVE_STOP_SEQUENCES,
+    sanitize_chat_messages_for_model,
+)
 from models.downloader import is_partial_gguf_shard, resolve_split_gguf_part_paths
 from models.gguf_shard_loader import (
     GgufSimpleKVCache,
     can_load_gguf_pytorch_shard,
     load_gguf_pytorch_shard,
 )
+from models.media_generator import (
+    GeneratedMediaArtifact,
+    MediaKind,
+    UniversalMediaGenerator,
+    detect_generative_media_kind,
+)
+from models.vision_projector import MtmdShardedVisionProjector
 
 logger = logging.getLogger("shardai.models.runner")
 
 DEFAULT_HIDDEN_DIM: int = 4096
 DEFAULT_TOTAL_LAYERS: int = 32
+DEFAULT_NATIVE_LLAMA_N_CTX: int = 4096
+HIGH_RAM_NATIVE_LLAMA_N_CTX: int = 8192
 MAX_KV_CACHE_ENTRIES: int = 8
 KV_CACHE_TTL_SECONDS: float = 120.0
+
+
+def resolve_native_llama_n_ctx(max_ram_mb: int) -> int:
+    """Resolve `llama_cpp` context window (`4096` default, `8192` when >= 8 GB RAM, or env override)."""
+    raw_override = os.getenv("SHARDAI_LLAMA_N_CTX", "").strip()
+    if raw_override:
+        try:
+            parsed = int(raw_override)
+            if 512 <= parsed <= 131072:
+                return parsed
+        except ValueError:
+            pass
+    return HIGH_RAM_NATIVE_LLAMA_N_CTX if max_ram_mb >= 8192 else DEFAULT_NATIVE_LLAMA_N_CTX
 
 
 @dataclass
@@ -70,7 +97,16 @@ def _extract_eos_token_ids(config: Any, tokenizer: Any) -> set[int]:
     if isinstance(tok_eos, int):
         eos_ids.add(tok_eos)
 
-    for special_tok in ("<|im_end|>", "<|eot_id|>", "</s>"):
+    for special_tok in (
+        "<|im_end|>",
+        "<|eot_id|>",
+        "</s>",
+        "<end_of_turn>",
+        "<|endoftext|>",
+        "<|end_of_text|>",
+        "<|END_OF_TURN_TOKEN|>",
+        "<|return|>",
+    ):
         tok_id = tokenizer.convert_tokens_to_ids(special_tok)
         if isinstance(tok_id, int) and tok_id >= 0:
             eos_ids.add(tok_id)
@@ -206,6 +242,7 @@ class ShardModelRunner:
         self.use_mmap: bool = use_mmap
         self._native_handle: Any | None = native_handle
         self._has_vision_chat_handler: bool = False
+        self.last_native_finish_reason: str | None = None
         self._native_lock: threading.Lock = threading.Lock()
         self._stop_events_lock: threading.Lock = threading.Lock()
         self._active_stop_events: set[threading.Event] = set()
@@ -226,13 +263,37 @@ class ShardModelRunner:
         self._compute_dtype: Any | None = None
         self._device: Any = "cpu"
         self._ggml_engine: Any | None = None
+        self._sharded_vision_projector: MtmdShardedVisionProjector | None = None
+        self._media_generator: UniversalMediaGenerator | None = None
+        self.media_kind: MediaKind | None = None
+        self._is_media_model: bool = False
         self._sessions: OrderedDict[str, _RequestSession] = OrderedDict()
 
+        detected_media = detect_generative_media_kind(self.model_id, self.model_path)
         if hf_model is not None and hf_config is not None:
             self._init_from_existing_hf_model(
                 hf_model=hf_model,
                 hf_config=hf_config,
                 hf_tokenizer=hf_tokenizer,
+            )
+        elif self._native_handle is None and detected_media is not None:
+            self.media_kind = detected_media
+            self._is_media_model = True
+            if self.is_head_node:
+                self._media_generator = UniversalMediaGenerator(
+                    model_id=self.model_id,
+                    model_path=self.model_path,
+                    media_kind=detected_media,
+                    max_ram_mb=self.max_ram_mb,
+                )
+            logger.info(
+                "Initialized universal %s generation runner for %s (role=%s, layers=%d..%d/%d)",
+                detected_media,
+                self.model_id,
+                "HEAD" if self.is_head_node else "WORKER",
+                self.shard_layer_start,
+                self.shard_layer_end,
+                self.total_layers,
             )
         elif self._native_handle is None and self.model_path is not None:
             candidate = Path(self.model_path)
@@ -279,8 +340,13 @@ class ShardModelRunner:
 
     @property
     def is_real_model(self) -> bool:
-        """Return True when executing real PyTorch sharded weights or native llama_cpp."""
-        return self._is_real_pytorch or (self._native_handle is not None)
+        """Return True when executing real PyTorch sharded weights, native llama_cpp, or media Diffusion."""
+        return self._is_real_pytorch or (self._native_handle is not None) or self._is_media_model
+
+    @property
+    def is_media_model(self) -> bool:
+        """Return True when this runner hosts a generative Image or Video Diffusion/DiT model."""
+        return self._is_media_model
 
     @property
     def has_native_llama(self) -> bool:
@@ -293,8 +359,15 @@ class ShardModelRunner:
         return self._is_real_pytorch
 
     @property
+    def supports_sharded_vision(self) -> bool:
+        """Return True when the Head Node has an active `MtmdShardedVisionProjector` for P2P sharding."""
+        return self._sharded_vision_projector is not None
+
+    @property
     def has_vision_support(self) -> bool:
-        """Return True when a multimodal vision chat handler is active (or mocked without model_path)."""
+        """Return True when multimodal vision/media input is supported on this runner."""
+        if self._is_media_model or self._sharded_vision_projector is not None:
+            return True
         if self._native_handle is not None and self.model_path is None:
             return True
         return self._has_vision_chat_handler
@@ -586,6 +659,25 @@ class ShardModelRunner:
             if isinstance(cfg_eos, int):
                 self._eos_token_ids = {cfg_eos}
         self._is_real_pytorch = True
+        if self.is_head_node and self.mmproj_path and Path(self.mmproj_path).is_file():
+            try:
+                self._sharded_vision_projector = MtmdShardedVisionProjector(
+                    model_path=gguf_path,
+                    mmproj_path=self.mmproj_path,
+                    hidden_dim=self.hidden_dim,
+                )
+                logger.info(
+                    "Attached sharded vision projector '%s' on Head Node for %s",
+                    Path(self.mmproj_path).name,
+                    self.model_id,
+                )
+            except Exception as vis_exc:
+                logger.warning(
+                    "Could not initialize sharded vision projector '%s' (%s); "
+                    "continuing with text-only sharded inference.",
+                    self.mmproj_path,
+                    vis_exc,
+                )
         logger.info(
             "Loaded GGUF PyTorch shard for %s: layers %d..%d/%d (dtype=%s, role=%s)",
             self.model_id,
@@ -608,10 +700,11 @@ class ShardModelRunner:
                 and self.mmproj_path
                 and Path(self.mmproj_path).is_file()
             )
+            resolved_n_ctx = resolve_native_llama_n_ctx(self.max_ram_mb)
             llama_kwargs: dict[str, Any] = {
                 "model_path": gguf_path,
                 "n_gpu_layers": n_layers,
-                "n_ctx": 4096 if use_vision_projector else 2048,
+                "n_ctx": resolved_n_ctx,
                 # use_mmap=True -> pages missing weights from SSD (Disk Offload, no OOM);
                 # use_mlock must stay False so the OS is free to evict mapped pages.
                 "use_mmap": self.use_mmap,
@@ -659,7 +752,7 @@ class ShardModelRunner:
         self,
         prompt: str,
         messages: list[dict[str, Any]] | None = None,
-        max_tokens: int = 256,
+        max_tokens: int = 2048,
         temperature: float = 0.7,
         stop_event: threading.Event | None = None,
         cancel_event: threading.Event | None = None,
@@ -675,13 +768,15 @@ class ShardModelRunner:
 
         try:
             with self._native_lock:
+                self.last_native_finish_reason = None
                 native_handle = self._native_handle
                 if native_handle is None or self._is_native_cancelled(stop_event, cancel_event):
                     return
 
                 use_chat: bool = bool(messages)
                 if use_chat:
-                    if messages_contain_image(messages) and not self.has_vision_support:
+                    clean_messages = sanitize_chat_messages_for_model(messages) or messages
+                    if messages_contain_image(clean_messages) and not self.has_vision_support:
                         raise ValueError(
                             f"Model '{self.model_id}' does not support image or vision attachments "
                             "(no vision projector loaded). Please switch to a Vision/Multimodal "
@@ -689,16 +784,32 @@ class ShardModelRunner:
                         )
                     try:
                         stream = native_handle.create_chat_completion(
-                            messages=messages,
+                            messages=clean_messages,
                             max_tokens=max_tokens,
                             temperature=temperature,
+                            stop=list(UNIVERSAL_NATIVE_STOP_SEQUENCES),
                             stream=True,
                         )
                     except TypeError as exc:
-                        raise ValueError(
-                            f"Model '{self.model_id}' does not support this attachment format "
-                            f"(model error: {exc}). Please switch to a Vision/Multimodal model or send text only."
-                        ) from exc
+                        # Fallback if a mock/custom native_handle does not accept `stop`
+                        if "stop" in str(exc):
+                            try:
+                                stream = native_handle.create_chat_completion(
+                                    messages=clean_messages,
+                                    max_tokens=max_tokens,
+                                    temperature=temperature,
+                                    stream=True,
+                                )
+                            except TypeError as inner_exc:
+                                raise ValueError(
+                                    f"Model '{self.model_id}' does not support this attachment format "
+                                    f"(model error: {inner_exc}). Please switch to a Vision/Multimodal model or send text only."
+                                ) from inner_exc
+                        else:
+                            raise ValueError(
+                                f"Model '{self.model_id}' does not support this attachment format "
+                                f"(model error: {exc}). Please switch to a Vision/Multimodal model or send text only."
+                            ) from exc
                 else:
                     stream = native_handle.create_completion(
                         prompt=prompt,
@@ -720,6 +831,8 @@ class ShardModelRunner:
                         )
                         text: str = raw_text if isinstance(raw_text, str) else ""
                         finish = choice.get("finish_reason")
+                        if isinstance(finish, str) and finish:
+                            self.last_native_finish_reason = finish
                         is_eos: bool = finish is not None and finish != ""
                         if text or is_eos:
                             yield step, text, bool(is_eos)
@@ -806,12 +919,13 @@ class ShardModelRunner:
                 "Multimodal image attachments require single-node native vision execution "
                 "and cannot be flattened into text-only sharded token IDs."
             )
+        cleaned_messages = sanitize_chat_messages_for_model(messages) or messages
         text_messages: list[dict[str, str]] = [
             {
                 "role": str(m.get("role") or "user"),
                 "content": self._flatten_message_content(m.get("content")),
             }
-            for m in messages
+            for m in cleaned_messages
         ]
         if self._tokenizer is not None:
             if getattr(self._tokenizer, "chat_template", None):
@@ -852,6 +966,72 @@ class ShardModelRunner:
 
         words: list[str] = prompt.strip().split()
         return [1] + [(abs(hash(word)) % 31999) + 2 for word in words]
+
+    def forward_multimodal_prefill(
+        self,
+        messages: list[dict[str, Any]],
+        request_id: str = "default",
+        approved_media_dir: Path | None = None,
+    ) -> tuple[bytes, tuple[int, int]]:
+        """Project multimodal `messages` (text + images/video frames) on Head Node and run Head layers."""
+        if not self._is_real_pytorch or self._sharded_vision_projector is None:
+            raise RuntimeError(
+                "Sharded multimodal vision projector is not active on this Head Node."
+            )
+        if self._embed_tokens is None:
+            raise RuntimeError("Head node embedding layer is not loaded for multimodal prefill.")
+
+        import torch  # type: ignore[import-not-found]
+
+        def _embed_ids(token_ids: list[int] | tuple[int, ...]) -> torch.Tensor:
+            with torch.inference_mode():
+                ids_t = torch.tensor([list(token_ids)], dtype=torch.long)
+                return self._embed_tokens(ids_t).squeeze(0).to(device="cpu", dtype=torch.float32)
+
+        embd_2d = self._sharded_vision_projector.project_messages_to_embeddings(
+            messages,
+            _embed_ids,
+            approved_media_dir=approved_media_dir,
+        )
+        seq_len, hidden_dim = int(embd_2d.shape[0]), int(embd_2d.shape[1])
+        return self.forward_pass(
+            embd_2d.numpy().tobytes(),
+            shape=(seq_len, hidden_dim),
+            request_id=request_id,
+            step_index=0,
+        )
+
+    def generate_media(
+        self,
+        *,
+        prompt: str,
+        negative_prompt: str | None = None,
+        input_image_urls: list[str] | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        num_inference_steps: int | None = None,
+        num_frames: int | None = None,
+        guidance_scale: float | None = None,
+        stop_event: threading.Event | None = None,
+        on_step: Any | None = None,
+    ) -> GeneratedMediaArtifact:
+        """Execute Image or Video generation on the Head Node's `UniversalMediaGenerator`."""
+        if self._media_generator is None:
+            raise RuntimeError(
+                f"Model '{self.model_id}' is not configured as a Head-Node media generator."
+            )
+        return self._media_generator.generate(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            input_image_urls=input_image_urls,
+            width=width,
+            height=height,
+            num_inference_steps=num_inference_steps,
+            num_frames=num_frames,
+            guidance_scale=guidance_scale,
+            stop_event=stop_event,
+            on_step=on_step,
+        )
 
     def embed_tokens_to_raw_tensor(self, token_ids: list[int]) -> tuple[bytes, tuple[int, int]]:
         """Project input token IDs into an initial contiguous float32 tensor buffer."""
@@ -1129,6 +1309,17 @@ class ShardModelRunner:
             close_engine = getattr(ggml_engine, "close", None)
             if callable(close_engine):
                 close_engine()
+
+        vis_proj = self._sharded_vision_projector
+        self._sharded_vision_projector = None
+        if vis_proj is not None:
+            vis_proj.close()
+
+        media_gen = self._media_generator
+        self._media_generator = None
+        self._is_media_model = False
+        if media_gen is not None:
+            media_gen.close()
 
         with self._native_lock:
             if self._native_handle is not None:

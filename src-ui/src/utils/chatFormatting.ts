@@ -10,12 +10,241 @@ export interface ParsedThinkingContent {
   isThinkingInProgress: boolean;
 }
 
-const OPEN_THINK_TAG_RE = /<(think|thought|thinking)\s*>/gi;
+const CODE_SEGMENT_RE = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]+`)/g;
+
+const LEADING_ROLE_PREFIX_RE =
+  /^\s*(?:<extra_id_1>\s*Assistant\s*:?\s*|<extra_id_2>[^\n]*\n|<\|im_start\|>\s*assistant\b[^\n]*\n?|<\|start_header_id\|>\s*assistant\s*<\|end_header_id\|>\s*|<start_of_turn>\s*model\s*|<\|assistant\|>\s*|<\|CHATBOT_TOKEN\|>\s*|<\|start\|>\s*assistant\s*(?:<\|channel\|>(?:final|response)<\|message\|>\s*)?|<｜Assistant｜>\s*)+/i;
+
+const POSSIBLE_LEADING_PREFIXES = [
+  "<extra_id_1>",
+  "<extra_id_2>",
+  "<|im_start|>",
+  "<|start_header_id|>",
+  "<start_of_turn>",
+  "<|assistant|>",
+  "<|chatbot_token|>",
+  "<|start|>",
+  "<｜assistant｜>",
+];
+
+const REASONING_TAG_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/<(?:thought|thinking|reasoning)\s*>/gi, "<think>"],
+  [/<\/(?:thought|thinking|reasoning)\s*>/gi, "</think>"],
+  [/<\|START_THINKING\|>/gi, "<think>"],
+  [/<\|END_THINKING\|>/gi, "</think>"],
+  [/\[THINK\]/gi, "<think>"],
+  [/\[\/THINK\]/gi, "</think>"],
+  [
+    /(?:<\|start\|>\s*assistant\s*)?<\|channel\|>\s*(?:analysis|thought|commentary)\s*<\|message\|>/gi,
+    "<think>",
+  ],
+  [
+    /<\|end\|>\s*(?:<\|start\|>\s*assistant\s*)?<\|channel\|>\s*(?:final|response)\s*<\|message\|>/gi,
+    "</think>\n\n",
+  ],
+  [
+    /(?:<\|start\|>\s*assistant\s*)?<\|channel\|>\s*(?:final|response)\s*<\|message\|>/gi,
+    "",
+  ],
+];
+
+const TURN_STOP_RE =
+  /(?:<extra_id_0>|<extra_id_1>|\n\s*<extra_id_2>|<\|im_end\|>|<\|im_start\|>\s*(?:user|system|tool)\b|<\|endoftext\|>|<\|eot_id\|>|<\|eom_id\|>|<\|end_of_text\|>|<\|start_header_id\|>\s*(?:user|system|ipython)\b|<end_of_turn>|<start_of_turn>\s*user\b|<eos>|<\|END_OF_TURN_TOKEN\|>|<\|USER_TOKEN\|>|<\|return\|>|<｜User｜>|<｜end▁of▁sentence｜>)/i;
+
+const INLINE_CONTROL_TOKENS_RE =
+  /(?:<extra_id_\d+>|<SPECIAL_\d+>|<\/?s>|<pad>|<unk>|<\|pad\|>|<\|end\|>|<\|assistant\|>|<\|user\|>)/gi;
+
+const STREAMING_PARTIAL_TAG_PREFIXES = [
+  "<extra_id_",
+  "<special_",
+  "<|",
+  "<｜",
+  "<s>",
+  "</s>",
+  "<pad>",
+  "<unk>",
+  "<eos>",
+  "<end_of_turn>",
+  "<start_of_turn>",
+  "<think>",
+  "</think>",
+  "<thought>",
+  "</thought>",
+  "<thinking>",
+  "</thinking>",
+  "<reasoning>",
+  "</reasoning>",
+];
+
+function isIncompleteLeadingHeader(text: string): boolean {
+  if (text.length >= 96) {
+    return false;
+  }
+  const stripped = text.trimStart();
+  if (!stripped) {
+    return true;
+  }
+  const lowered = stripped.toLowerCase();
+  if (
+    lowered.startsWith("<extra_id_2>") ||
+    lowered.startsWith("<|im_start|>") ||
+    lowered.startsWith("<|start|>")
+  ) {
+    return !stripped.includes("\n") && !lowered.includes("<|message|>");
+  }
+  if (lowered.startsWith("<extra_id_1>")) {
+    const after = stripped.slice("<extra_id_1>".length).trimStart().toLowerCase();
+    if (!after) {
+      return true;
+    }
+    if ("assistant".startsWith(after) || after.startsWith("assistant")) {
+      return after.length < "assistant\n".length && !after.includes("\n");
+    }
+    return false;
+  }
+  return POSSIBLE_LEADING_PREFIXES.some(
+    (prefix) =>
+      (prefix.startsWith(lowered) || lowered.startsWith(prefix)) &&
+      stripped.length < prefix.length + 16 &&
+      !stripped.includes("\n")
+  );
+}
+
+function stripStreamingTrailingPartialTag(prose: string): string {
+  if (!prose) {
+    return prose;
+  }
+  const lastLt = prose.lastIndexOf("<");
+  if (lastLt !== -1 && prose.length - lastLt <= 64) {
+    const afterLt = prose.slice(lastLt);
+    if (!afterLt.includes(">") && !afterLt.includes("\n")) {
+      const afterLower = afterLt.toLowerCase();
+      if (
+        STREAMING_PARTIAL_TAG_PREFIXES.some(
+          (prefix) => prefix.startsWith(afterLower) || afterLower.startsWith(prefix)
+        )
+      ) {
+        return prose.slice(0, lastLt);
+      }
+    }
+  }
+  const lastBr = prose.lastIndexOf("[");
+  if (lastBr !== -1 && prose.length - lastBr <= 16) {
+    const afterBr = prose.slice(lastBr);
+    if (!afterBr.includes("]") && !afterBr.includes("\n") && afterBr.length >= 2) {
+      const afterUpper = afterBr.toUpperCase();
+      if ("[THINK]".startsWith(afterUpper) || "[/THINK]".startsWith(afterUpper)) {
+        return prose.slice(0, lastBr);
+      }
+    }
+  }
+  return prose;
+}
+
+interface NormalizedBodyResult {
+  segments: Array<{ text: string; isCode: boolean }>;
+  modified: boolean;
+}
+
+function normalizeUniversalSegments(
+  rawContent: string,
+  isStreaming: boolean
+): NormalizedBodyResult {
+  let modified = false;
+  let body = rawContent.replace(LEADING_ROLE_PREFIX_RE, () => {
+    modified = true;
+    return "";
+  });
+
+  if (isStreaming && isIncompleteLeadingHeader(body)) {
+    return { segments: [], modified: true };
+  }
+
+  const rawParts = body.split(CODE_SEGMENT_RE);
+  const segments: Array<{ text: string; isCode: boolean }> = [];
+
+  for (let i = 0; i < rawParts.length; i += 1) {
+    const part = rawParts[i];
+    if (!part) {
+      continue;
+    }
+    const isCode = i % 2 === 1;
+    if (isCode) {
+      segments.push({ text: part, isCode: true });
+      continue;
+    }
+
+    let prose = part;
+    for (const [pattern, replacement] of REASONING_TAG_REPLACEMENTS) {
+      const next = prose.replace(pattern, replacement);
+      if (next !== prose) {
+        modified = true;
+        prose = next;
+      }
+    }
+
+    const stopMatch = TURN_STOP_RE.exec(prose);
+    if (stopMatch !== null) {
+      prose = prose.slice(0, stopMatch.index);
+      modified = true;
+      const cleanedStopped = prose.replace(INLINE_CONTROL_TOKENS_RE, () => {
+        modified = true;
+        return "";
+      });
+      if (cleanedStopped) {
+        segments.push({ text: cleanedStopped, isCode: false });
+      }
+      break;
+    }
+
+    const cleanedProse = prose.replace(INLINE_CONTROL_TOKENS_RE, () => {
+      modified = true;
+      return "";
+    });
+    segments.push({ text: cleanedProse, isCode: false });
+  }
+
+  if (isStreaming && segments.length > 0) {
+    const lastSeg = segments[segments.length - 1];
+    if (!lastSeg.isCode) {
+      const trimmedTail = stripStreamingTrailingPartialTag(lastSeg.text);
+      if (trimmedTail !== lastSeg.text) {
+        lastSeg.text = trimmedTail;
+        modified = true;
+      }
+    }
+  }
+
+  // Handle orphan closing `</think>` when `<think>` was part of the model prompt template
+  let sawOpenThink = false;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.isCode) {
+      continue;
+    }
+    const openIdx = seg.text.search(/<think\s*>/i);
+    const closeIdx = seg.text.search(/<\/think\s*>/i);
+    if (openIdx !== -1 && (closeIdx === -1 || openIdx < closeIdx)) {
+      sawOpenThink = true;
+      break;
+    }
+    if (closeIdx !== -1 && !sawOpenThink) {
+      segments.unshift({ text: "<think>", isCode: false });
+      modified = true;
+      break;
+    }
+  }
+
+  return { segments, modified };
+}
+
+const PROSE_THINK_TOKEN_RE = /<(\/?)think\s*>/gi;
 
 /**
- * Separate `<think>...</think>` / `<thought>...</thought>` / `<thinking>...</thinking>` blocks
- * from the final answer so DeepSeek and other reasoning models show only the final answer inline,
- * with reasoning tucked behind a collapsible header toggle.
+ * Normalize model-specific control/turn tags (`<extra_id_*>`, ChatML, Llama, Gemma, Cohere,
+ * OpenAI Harmony) and separate reasoning blocks (`<think>`, `<thought>`, `<thinking>`,
+ * `<reasoning>`, `[THINK]`, `<|START_THINKING|>`, Harmony `analysis` channel, or orphan `</think>`)
+ * from the final Markdown answer while preserving code blocks and inline backticks.
  */
 export function parseThinkingContent(
   rawContent: string,
@@ -30,68 +259,112 @@ export function parseThinkingContent(
     };
   }
 
-  const thinkingParts: string[] = [];
+  const { segments, modified } = normalizeUniversalSegments(rawContent, isStreaming);
+  if (segments.length === 0) {
+    return {
+      hasThinking: false,
+      thinking: "",
+      answer: "",
+      isThinkingInProgress: false,
+    };
+  }
+
+  const thinkingChunks: string[] = [];
+  let currentThinking: string[] = [];
   const answerParts: string[] = [];
-  let cursor = 0;
+  let inThinking = false;
+  let sawAnyThinkTag = false;
+
+  for (const seg of segments) {
+    if (seg.isCode) {
+      if (inThinking) {
+        currentThinking.push(seg.text);
+      } else {
+        answerParts.push(seg.text);
+      }
+      continue;
+    }
+
+    let cursor = 0;
+    PROSE_THINK_TOKEN_RE.lastIndex = 0;
+    let match = PROSE_THINK_TOKEN_RE.exec(seg.text);
+    while (match !== null) {
+      sawAnyThinkTag = true;
+      const isClosing = match[1] === "/";
+      const before = seg.text.slice(cursor, match.index);
+      if (before) {
+        if (inThinking) {
+          currentThinking.push(before);
+        } else {
+          answerParts.push(before);
+        }
+      }
+      if (!isClosing && !inThinking) {
+        inThinking = true;
+        currentThinking = [];
+      } else if (isClosing && inThinking) {
+        const block = currentThinking.join("").trim();
+        if (block) {
+          thinkingChunks.push(block);
+        }
+        currentThinking = [];
+        inThinking = false;
+      }
+      cursor = PROSE_THINK_TOKEN_RE.lastIndex;
+      match = PROSE_THINK_TOKEN_RE.exec(seg.text);
+    }
+
+    if (cursor < seg.text.length) {
+      const tail = seg.text.slice(cursor);
+      if (inThinking) {
+        currentThinking.push(tail);
+      } else {
+        answerParts.push(tail);
+      }
+    }
+  }
+
   let isThinkingInProgress = false;
-
-  OPEN_THINK_TAG_RE.lastIndex = 0;
-  let openMatch = OPEN_THINK_TAG_RE.exec(rawContent);
-
-  while (openMatch !== null) {
-    const tagName = openMatch[1];
-    const openStart = openMatch.index;
-    const openEnd = OPEN_THINK_TAG_RE.lastIndex;
-
-    if (openStart > cursor) {
-      answerParts.push(rawContent.slice(cursor, openStart));
+  if (inThinking) {
+    const partial = currentThinking.join("").trim();
+    if (partial) {
+      thinkingChunks.push(partial);
     }
-
-    const closeRe = new RegExp(`</${tagName}\\s*>`, "i");
-    const remainder = rawContent.slice(openEnd);
-    const closeMatch = closeRe.exec(remainder);
-
-    if (closeMatch === null) {
-      const partialThinking = remainder.trim();
-      if (partialThinking) {
-        thinkingParts.push(partialThinking);
-      }
-      if (isStreaming) {
-        isThinkingInProgress = true;
-      }
-      cursor = rawContent.length;
-      break;
+    if (isStreaming) {
+      isThinkingInProgress = true;
     }
-
-    const innerThinking = remainder.slice(0, closeMatch.index).trim();
-    if (innerThinking) {
-      thinkingParts.push(innerThinking);
-    }
-    cursor = openEnd + closeMatch.index + closeMatch[0].length;
-    OPEN_THINK_TAG_RE.lastIndex = cursor;
-    openMatch = OPEN_THINK_TAG_RE.exec(rawContent);
   }
 
-  if (cursor < rawContent.length) {
-    answerParts.push(rawContent.slice(cursor));
-  }
+  const hasAnyTag = sawAnyThinkTag || thinkingChunks.length > 0 || isThinkingInProgress;
+  const joinedAnswer = answerParts.join("");
 
-  const hasAnyTag = thinkingParts.length > 0 || isThinkingInProgress;
   if (!hasAnyTag) {
     return {
       hasThinking: false,
       thinking: "",
-      answer: rawContent,
+      answer: modified ? joinedAnswer.trim() : joinedAnswer,
       isThinkingInProgress: false,
     };
   }
 
   return {
     hasThinking: true,
-    thinking: thinkingParts.join("\n\n").trim(),
-    answer: answerParts.join("").replace(/^\s*\n{2,}/, "").trim(),
+    thinking: thinkingChunks.join("\n\n").trim(),
+    answer: joinedAnswer.replace(/^\s*\n{2,}/, "").trim(),
     isThinkingInProgress,
   };
+}
+
+/** Extract clean final assistant Markdown answer without reasoning or control tags (for history/copy). */
+export function extractCleanAssistantAnswer(rawContent: string): string {
+  if (!rawContent) {
+    return "";
+  }
+  const clean = parseThinkingContent(rawContent, false).answer.trim();
+  return clean.replace(
+    /!\[([^\]]*)\]\(data:(?:image|video)\/[^)]+\)/gi,
+    (_m, label: string) => `[Generated media: ${label || "media"}]`
+  );
 }
 
 /** Deterministic fallback token estimate when exact SSE usage metadata is absent. */

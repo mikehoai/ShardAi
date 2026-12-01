@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   estimateTokenCount,
+  extractCleanAssistantAnswer,
   formatNetworkSpeedSummary,
   formatTokenCount,
   parseThinkingContent,
@@ -72,5 +73,53 @@ describe("chatFormatting helpers", () => {
     ).toBe("24.5 Mbps • 19 ms • 18.2 tok/s");
 
     expect(formatNetworkSpeedSummary({ isSolo: true })).toBe("Local memory");
+  });
+
+  it("normalizes NVIDIA <extra_id_*>, orphan </think>, Harmony, Gemma, and preserves code spans", () => {
+    const nvidia = parseThinkingContent(
+      "<extra_id_1>Assistant\n<extra_id_2>quality:4,helpfulness:4\nClean **NVIDIA** output.<extra_id_3>\n<extra_id_1>User\nHallucinated turn"
+    );
+    expect(nvidia).toEqual({
+      hasThinking: false,
+      thinking: "",
+      answer: "Clean **NVIDIA** output.",
+      isThinkingInProgress: false,
+    });
+
+    // Streaming partial `<extra_id_` tail is hidden so partial control tags never flash
+    const nvidiaStreaming = parseThinkingContent("Streaming reply<extra_id_1", true);
+    expect(nvidiaStreaming.answer).toBe("Streaming reply");
+
+    // Orphan closing `</think>` when `<think>` was part of the prompt template
+    const orphanThink = parseThinkingContent(
+      "Step A: inspect prompt\nStep B: conclude</think>\n\nUniversal **answer**."
+    );
+    expect(orphanThink.hasThinking).toBe(true);
+    expect(orphanThink.thinking).toBe("Step A: inspect prompt\nStep B: conclude");
+    expect(orphanThink.answer).toBe("Universal **answer**.");
+
+    // OpenAI Harmony + Cohere + Gemma variants
+    const harmony = parseThinkingContent(
+      "<|start|>assistant<|channel|>analysis<|message|>Hidden chain<|end|><|start|>assistant<|channel|>final<|message|>Harmony result<|return|>"
+    );
+    expect(harmony.hasThinking).toBe(true);
+    expect(harmony.thinking).toBe("Hidden chain");
+    expect(harmony.answer).toBe("Harmony result");
+
+    // Preserves `<extra_id_0>` and `<think>` inside inline code and fenced code blocks
+    const withCode = parseThinkingContent(
+      "<think>Internal note</think>\n\nExplain `<extra_id_0>` and `<think>demo</think>`:\n```txt\n<extra_id_1>User\n```"
+    );
+    expect(withCode.hasThinking).toBe(true);
+    expect(withCode.thinking).toBe("Internal note");
+    expect(withCode.answer).toContain("`<extra_id_0>`");
+    expect(withCode.answer).toContain("`<think>demo</think>`");
+    expect(withCode.answer).toContain("<extra_id_1>User");
+
+    expect(
+      extractCleanAssistantAnswer(
+        "<extra_id_1>Assistant\n<think>secret</think>\n\nClean history payload<extra_id_0>"
+      )
+    ).toBe("Clean history payload");
   });
 });

@@ -5,6 +5,7 @@ import { MarkdownMessage } from "../components/MarkdownMessage";
 
 interface ChatRequestBody {
   model: string;
+  max_tokens?: number;
   messages: Array<{
     role: string;
     content: string;
@@ -576,5 +577,171 @@ describe("ChatWindow Markdown Formatting, Copy & Inline Edit", () => {
       );
     });
     expect(screen.getAllByTestId("chat-msg-tokens")[1].textContent).toContain("9 tok");
+  });
+
+  it("strips leaked NVIDIA <extra_id_*> tags in UI, copy payload, and multi-turn request history", async () => {
+    const sentBodies: ChatRequestBody[] = [];
+    let turn = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      turn += 1;
+      if (typeof init?.body === "string") {
+        sentBodies.push(JSON.parse(init.body) as ChatRequestBody);
+      }
+      if (turn === 1) {
+        return createSseResponse([
+          "<extra_id_1>Assistant\n",
+          "<extra_id_2>quality:4\n",
+          "Implicit reasoning before orphan close.\n</think>\n\n",
+          "Clean **Nemotron** answer.<extra_id_3>\n<extra_id_1>User\nFake follow-up",
+        ]);
+      }
+      return createSseResponse(["Second turn clean reply."]);
+    });
+
+    render(
+      <ChatWindow
+        isOpen={true}
+        isModelReady={true}
+        coveragePercent={100}
+        apiBaseUrl="http://127.0.0.1:8000/v1"
+        sessionToken="sk-nvidia-norm"
+        modelId="nvidia/Mistral-NeMo-Minitron-8B-Instruct"
+        onClose={vi.fn()}
+      />
+    );
+
+    fireEvent.change(screen.getByTestId("chat-input"), {
+      target: { value: "Hello NVIDIA" },
+    });
+    fireEvent.click(screen.getByTestId("chat-send-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-thinking-toggle")).toBeTruthy();
+    });
+
+    const assistantBubble = screen.getByTestId("chat-message-assistant");
+    expect(assistantBubble.textContent).toContain("Clean Nemotron answer.");
+    expect(assistantBubble.textContent).not.toContain("extra_id");
+    expect(assistantBubble.textContent).not.toContain("Fake follow-up");
+
+    // Copy assistant reply copies only the clean Markdown answer
+    const copyButtons = screen.getAllByTestId("chat-copy-msg-btn");
+    await act(async () => {
+      fireEvent.click(copyButtons[1]);
+      await Promise.resolve();
+    });
+    expect(writeTextMock).toHaveBeenCalledWith("Clean **Nemotron** answer.");
+
+    // Follow-up turn sends sanitized assistant history (no `<think>` or `<extra_id_*>`)
+    fireEvent.change(screen.getByTestId("chat-input"), {
+      target: { value: "Follow-up question" },
+    });
+    fireEvent.click(screen.getByTestId("chat-send-btn"));
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("chat-message-assistant")).toHaveLength(2);
+    });
+
+    expect(sentBodies[1].messages).toEqual([
+      { role: "user", content: "Hello NVIDIA" },
+      { role: "assistant", content: "Clean **Nemotron** answer." },
+      { role: "user", content: "Follow-up question" },
+    ]);
+    expect(sentBodies[0].max_tokens).toBe(2048);
+  });
+
+  it("shows token-limit notice on finish_reason=length and reports error if SSE drops before [DONE]", async () => {
+    const encoder = new TextEncoder();
+    let callIdx = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        // Turn 1: hits max_tokens (`finish_reason: "length"`) with proper `[DONE]`
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  choices: [{ delta: { content: "Cut off mid-senten" }, finish_reason: null }],
+                })}\n\n`
+              )
+            );
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  choices: [{ delta: {}, finish_reason: "length" }],
+                  usage: { prompt_tokens: 8, completion_tokens: 2048, total_tokens: 2056 },
+                })}\n\n`
+              )
+            );
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+
+      // Turn 2: TCP/SSE stream closes abruptly WITHOUT `data: [DONE]`
+      const droppedStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({
+                choices: [{ delta: { content: "Partial before drop..." }, finish_reason: null }],
+              })}\n\n`
+            )
+          );
+          controller.close();
+        },
+      });
+      return new Response(droppedStream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+
+    render(
+      <ChatWindow
+        isOpen={true}
+        isModelReady={true}
+        coveragePercent={100}
+        apiBaseUrl="http://127.0.0.1:8000/v1"
+        sessionToken="sk-len-drop-test"
+        modelId="Qwen/Qwen2.5-7B-Instruct"
+        onClose={vi.fn()}
+      />
+    );
+
+    // 1. Verify `finish_reason: "length"` displays `(Stopped: max token limit reached)` without error
+    fireEvent.change(screen.getByTestId("chat-input"), {
+      target: { value: "Write a very long story" },
+    });
+    fireEvent.click(screen.getByTestId("chat-send-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-length-limit-note").textContent).toBe(
+        "(Stopped: max token limit reached)"
+      );
+    });
+    expect(screen.queryByTestId("chat-error-banner")).toBeNull();
+
+    // 2. Verify abrupt SSE close without `[DONE]` surfaces explicit error banner while keeping partial text
+    fireEvent.change(screen.getByTestId("chat-input"), {
+      target: { value: "Test dropped stream" },
+    });
+    fireEvent.click(screen.getByTestId("chat-send-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("chat-error-banner").textContent).toContain(
+        "[DONE] marker missing"
+      );
+    });
+    const assistantBubbles = screen.getAllByTestId("chat-message-assistant");
+    expect(assistantBubbles[1].textContent).toContain("Partial before drop...");
   });
 });

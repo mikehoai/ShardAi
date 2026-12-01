@@ -182,6 +182,8 @@ export async function stopLocalNode(): Promise<NodeStatusResponse> {
   return (await response.json()) as NodeStatusResponse;
 }
 
+export const DEFAULT_CHAT_MAX_TOKENS = 2048;
+
 export interface StreamChatCompletionOptions {
   apiBaseUrl: string;
   apiKey: string;
@@ -189,9 +191,26 @@ export interface StreamChatCompletionOptions {
   messages: OpenAIChatMessagePayload[];
   onToken: (token: string) => void;
   onUsage?: (usage: ChatTokenUsage) => void;
+  onFinishReason?: (finishReason: string) => void;
   signal?: AbortSignal;
   temperature?: number;
   maxTokens?: number;
+}
+
+function extractFinishReason(parsed: unknown): string | null {
+  if (typeof parsed !== "object" || parsed === null) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  if (!Array.isArray(record.choices) || record.choices.length === 0) {
+    return null;
+  }
+  const firstChoice = record.choices[0];
+  if (typeof firstChoice !== "object" || firstChoice === null) {
+    return null;
+  }
+  const reason = (firstChoice as Record<string, unknown>).finish_reason;
+  return typeof reason === "string" && reason.trim().length > 0 ? reason.trim() : null;
 }
 
 function extractUsageInfo(parsed: unknown): ChatTokenUsage | null {
@@ -305,6 +324,10 @@ export async function streamChatCompletion(
     if (errorMessage) {
       throw new Error(errorMessage);
     }
+    const finishReason = extractFinishReason(data);
+    if (finishReason) {
+      options.onFinishReason?.(finishReason);
+    }
     const usage = extractUsageInfo(data);
     if (usage) {
       options.onUsage?.(usage);
@@ -320,6 +343,7 @@ export async function streamChatCompletion(
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let fullContent = "";
+  let receivedDone = false;
 
   const processEventBlock = (block: string): boolean => {
     const lines = block.split(/\r?\n/);
@@ -333,6 +357,7 @@ export async function streamChatCompletion(
         continue;
       }
       if (payload === "[DONE]") {
+        receivedDone = true;
         return true;
       }
       let parsed: unknown;
@@ -344,6 +369,10 @@ export async function streamChatCompletion(
       const { token, errorMessage } = extractDeltaContent(parsed);
       if (errorMessage) {
         throw new Error(errorMessage);
+      }
+      const finishReason = extractFinishReason(parsed);
+      if (finishReason) {
+        options.onFinishReason?.(finishReason);
       }
       const usage = extractUsageInfo(parsed);
       if (usage) {
@@ -377,6 +406,12 @@ export async function streamChatCompletion(
     }
   } finally {
     reader.releaseLock();
+  }
+
+  if (!receivedDone && !options.signal?.aborted) {
+    throw new Error(
+      "Chat stream ended unexpectedly before completion ([DONE] marker missing). Please check your connection and retry."
+    );
   }
 
   return fullContent;

@@ -380,7 +380,7 @@ class GenerateRequest(BaseModel):
     """Payload to trigger internal P2P pipeline SSE generation."""
 
     prompt: str = Field(..., min_length=1, max_length=16384)
-    max_tokens: int = Field(default=16, ge=1, le=2048)
+    max_tokens: int = Field(default=16, ge=1, le=8192)
     compress_activations: bool = Field(default=True)
     temperature: float = Field(default=0.7, ge=0.0, le=2.0)
 
@@ -532,14 +532,44 @@ class ChatMessage(BaseModel):
     content: str | list[dict[str, Any]]
 
 
+DEFAULT_CHAT_MAX_TOKENS: int = 2048
+MAX_CHAT_MAX_TOKENS: int = 8192
+
+
 class OpenAIChatCompletionRequest(BaseModel):
     """OpenAI-compatible request payload for POST /v1/chat/completions."""
 
     model: str = Field(..., min_length=1, description="Model identifier")
     messages: list[ChatMessage] = Field(..., min_length=1)
     stream: bool = Field(default=False, description="Enable OpenAI SSE token streaming")
-    max_tokens: int | None = Field(default=256, ge=1, le=4096)
+    max_tokens: int | None = Field(default=DEFAULT_CHAT_MAX_TOKENS, ge=1, le=MAX_CHAT_MAX_TOKENS)
     temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
+
+
+class OpenAIImageGenerationRequest(BaseModel):
+    """OpenAI-compatible request payload for POST /v1/images/generations."""
+
+    model: str | None = Field(default=None, description="Model identifier")
+    prompt: str = Field(..., min_length=1, max_length=8192)
+    negative_prompt: str | None = Field(default=None, max_length=4096)
+    n: int = Field(default=1, ge=1, le=4)
+    size: str = Field(default="512x512")
+    steps: int | None = Field(default=None, ge=1, le=100)
+    guidance_scale: float | None = Field(default=None, ge=0.0, le=30.0)
+    response_format: Literal["url", "b64_json"] = Field(default="url")
+
+
+class OpenAIVideoGenerationRequest(BaseModel):
+    """Request payload for POST /v1/videos/generations."""
+
+    model: str | None = Field(default=None, description="Model identifier")
+    prompt: str = Field(..., min_length=1, max_length=8192)
+    negative_prompt: str | None = Field(default=None, max_length=4096)
+    image_url: str | None = Field(default=None, description="Optional starting frame data:image/* URL")
+    size: str = Field(default="480x320")
+    num_frames: int | None = Field(default=17, ge=5, le=81)
+    steps: int | None = Field(default=None, ge=1, le=100)
+    guidance_scale: float | None = Field(default=None, ge=0.0, le=30.0)
 
 
 class OpenAIModelObject(BaseModel):

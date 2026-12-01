@@ -1219,6 +1219,70 @@ pre {
   user-select: none;
 }
 
+.chat-length-limit-note {
+  font-size: 10.5px;
+  font-style: italic;
+  color: var(--text-muted);
+  padding: 0 2px;
+  user-select: none;
+}
+
+.chat-md-media-card {
+  display: inline-flex;
+  flex-direction: column;
+  max-width: min(460px, 100%);
+  margin: 6px 0;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg-surface-subtle);
+}
+
+.chat-md-generated-image,
+.chat-md-generated-video {
+  display: block;
+  max-width: 100%;
+  max-height: 380px;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  background: #0d1117;
+}
+
+.chat-md-media-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.chat-md-media-caption {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-md-media-download {
+  appearance: none;
+  border: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-primary);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.chat-md-media-download:hover {
+  background: rgba(128, 128, 128, 0.12);
+}
+
 /* Collapsible Reasoning / Thinking Block */
 .chat-thinking-block {
   margin-bottom: 8px;

@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { streamChatCompletion } from "../services/engineApi";
+import { DEFAULT_CHAT_MAX_TOKENS, streamChatCompletion } from "../services/engineApi";
 import { extractDocumentText, MAX_DOC_TEXT_CHARS } from "../utils/documentExtractor";
 import {
   estimateTokenCount,
+  extractCleanAssistantAnswer,
   formatNetworkSpeedSummary,
   formatTokenCount,
   parseThinkingContent,
@@ -149,7 +150,44 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-async function extractVideoKeyframe(file: File): Promise<string | undefined> {
+async function optimizeImageDataUrl(file: File, rawDataUrl: string): Promise<string> {
+  if (
+    file.size <= 1_500_000 ||
+    typeof window === "undefined" ||
+    typeof document === "undefined" ||
+    typeof Image === "undefined" ||
+    (typeof navigator !== "undefined" && navigator.userAgent.toLowerCase().includes("jsdom"))
+  ) {
+    return rawDataUrl;
+  }
+
+  return new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const srcW = img.naturalWidth || img.width || 1024;
+        const srcH = img.naturalHeight || img.height || 1024;
+        const scale = Math.min(1, 1536 / Math.max(srcW, srcH));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(srcW * scale));
+        canvas.height = Math.max(1, Math.round(srcH * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", 0.88));
+      } catch {
+        resolve(rawDataUrl);
+      }
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+}
+
+async function extractVideoKeyframes(file: File, maxFrames = 4): Promise<string[]> {
   if (
     typeof window === "undefined" ||
     typeof document === "undefined" ||
@@ -158,19 +196,20 @@ async function extractVideoKeyframe(file: File): Promise<string | undefined> {
     (typeof navigator !== "undefined" &&
       navigator.userAgent.toLowerCase().includes("jsdom"))
   ) {
-    return undefined;
+    return [];
   }
 
   const objectUrl = URL.createObjectURL(file);
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
-  video.preload = "metadata";
+  video.preload = "auto";
 
   try {
-    return await new Promise<string | undefined>((resolve) => {
+    return await new Promise<string[]>((resolve) => {
       let settled = false;
-      const finish = (result: string | undefined): void => {
+      const captured: string[] = [];
+      const finish = (result: string[]): void => {
         if (settled) return;
         settled = true;
         window.clearTimeout(timerId);
@@ -179,9 +218,9 @@ async function extractVideoKeyframe(file: File): Promise<string | undefined> {
         resolve(result);
       };
 
-      const timerId = window.setTimeout(() => finish(undefined), 2000);
+      const timerId = window.setTimeout(() => finish(captured), 3500);
 
-      const captureFrame = (): void => {
+      const snapshotCurrentFrame = (): string | null => {
         try {
           const srcW = video.videoWidth || 640;
           const srcH = video.videoHeight || 360;
@@ -190,19 +229,54 @@ async function extractVideoKeyframe(file: File): Promise<string | undefined> {
           canvas.width = Math.max(1, Math.round(srcW * scale));
           canvas.height = Math.max(1, Math.round(srcH * scale));
           const ctx = canvas.getContext("2d");
-          if (!ctx) {
-            finish(undefined);
-            return;
-          }
+          if (!ctx) return null;
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          finish(canvas.toDataURL("image/jpeg", 0.85));
+          return canvas.toDataURL("image/jpeg", 0.84);
         } catch {
-          finish(undefined);
+          return null;
         }
       };
 
-      video.addEventListener("loadeddata", captureFrame, { once: true });
-      video.addEventListener("error", () => finish(undefined), { once: true });
+      const onLoadedData = (): void => {
+        const dur = video.duration;
+        if (!Number.isFinite(dur) || dur <= 0.8 || maxFrames <= 1) {
+          const single = snapshotCurrentFrame();
+          finish(single ? [single] : []);
+          return;
+        }
+
+        const ratios = [0.1, 0.37, 0.63, 0.9].slice(0, maxFrames);
+        const targets = ratios.map((r) => Math.max(0, Math.min(dur - 0.05, dur * r)));
+        let cursor = 0;
+
+        const seekNext = (): void => {
+          if (cursor >= targets.length) {
+            finish(captured);
+            return;
+          }
+          try {
+            video.currentTime = targets[cursor];
+          } catch {
+            const fallback = snapshotCurrentFrame();
+            if (fallback && captured.length === 0) captured.push(fallback);
+            finish(captured);
+          }
+        };
+
+        video.addEventListener("seeked", () => {
+          const shot = snapshotCurrentFrame();
+          if (shot) {
+            captured.push(shot);
+          }
+          cursor += 1;
+          seekNext();
+        });
+
+        seekNext();
+      };
+
+      video.addEventListener("loadeddata", onLoadedData, { once: true });
+      video.addEventListener("error", () => finish(captured), { once: true });
       video.src = objectUrl;
     });
   } finally {
@@ -232,7 +306,14 @@ export function buildOpenAIMessagePayload(
       }
     } else if (att.kind === "video") {
       sections.push(`[Attached video: ${att.name} (${formatFileSize(att.sizeBytes)})]`);
-      if (att.dataUrl) {
+      if (att.frameDataUrls && att.frameDataUrls.length > 0) {
+        for (const frameUrl of att.frameDataUrls) {
+          imageParts.push({
+            type: "image_url",
+            image_url: { url: frameUrl, detail: "auto" },
+          });
+        }
+      } else if (att.dataUrl) {
         imageParts.push({
           type: "image_url",
           image_url: { url: att.dataUrl, detail: "auto" },
@@ -470,7 +551,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
       try {
         if (kind === "image") {
-          const dataUrl = await readFileAsDataUrl(file);
+          const rawDataUrl = await readFileAsDataUrl(file);
+          const dataUrl = await optimizeImageDataUrl(file, rawDataUrl);
           if (isStaleSession()) {
             return;
           }
@@ -483,7 +565,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             dataUrl,
           });
         } else if (kind === "video") {
-          const keyframeUrl = await extractVideoKeyframe(file);
+          const keyframes = await extractVideoKeyframes(file, 4);
           if (isStaleSession()) {
             return;
           }
@@ -493,7 +575,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             mimeType: file.type || "video/mp4",
             sizeBytes: file.size,
             kind,
-            ...(keyframeUrl ? { dataUrl: keyframeUrl } : {}),
+            ...(keyframes[0] ? { dataUrl: keyframes[0] } : {}),
+            ...(keyframes.length > 0 ? { frameDataUrls: keyframes } : {}),
           });
         } else {
           const textContent = await extractDocumentText(file, MAX_DOC_TEXT_CHARS);
@@ -647,7 +730,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     };
 
     const requestHistory: OpenAIChatMessagePayload[] = [
-      ...baseHistory.map((m) => buildOpenAIMessagePayload(m.role, m.content, m.attachments)),
+      ...baseHistory.map((m) =>
+        buildOpenAIMessagePayload(
+          m.role,
+          m.role === "assistant" ? extractCleanAssistantAnswer(m.content) : m.content,
+          m.attachments
+        )
+      ),
       buildOpenAIMessagePayload(userMsg.role, userMsg.content, userMsg.attachments),
     ];
 
@@ -660,6 +749,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     let streamedChunkCount = 0;
     let streamedContent = "";
     let reportedCompletionTokens: number | null = null;
+    let reportedFinishReason: string | null = null;
     const streamStartedAt =
       typeof performance !== "undefined" ? performance.now() : Date.now();
 
@@ -669,7 +759,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         apiKey: sessionToken,
         model: modelId,
         messages: requestHistory,
+        maxTokens: DEFAULT_CHAT_MAX_TOKENS,
         signal: controller.signal,
+        onFinishReason: (reason) => {
+          if (!isMountedRef.current || abortControllerRef.current !== controller) {
+            return;
+          }
+          reportedFinishReason = reason;
+        },
         onUsage: (usage) => {
           if (!isMountedRef.current || abortControllerRef.current !== controller) {
             return;
@@ -762,6 +859,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                 ? { thinkingTokenCount: finalThinkingTokens }
                 : {}),
               ...(resolvedTps ? { tokensPerSec: resolvedTps } : {}),
+              ...(reportedFinishReason ? { finishReason: reportedFinishReason } : {}),
             };
           })
         );
@@ -1240,10 +1338,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   ? parseThinkingContent(msg.content, isLastStreamingAssistant)
                   : null;
               const isThinkingExpanded = expandedThinkingIds.has(msg.id);
-              const copyPayload =
-                parsedAssistant && parsedAssistant.hasThinking
-                  ? parsedAssistant.answer || msg.content
-                  : msg.content;
+              const copyPayload = parsedAssistant
+                ? parsedAssistant.answer || parsedAssistant.thinking
+                : msg.content;
               const msgTokenCount =
                 msg.tokenCount ?? estimateTokenCount(msg.content);
 
@@ -1410,9 +1507,19 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                                 <span className="chat-thinking-dot" />
                               </span>
                             ) : null
+                          ) : isLastStreamingAssistant && !(parsedAssistant?.answer ?? msg.content) ? (
+                            <span
+                              className="chat-thinking-indicator"
+                              data-testid="chat-thinking-indicator"
+                              aria-label="AI is thinking"
+                            >
+                              <span className="chat-thinking-dot" />
+                              <span className="chat-thinking-dot" />
+                              <span className="chat-thinking-dot" />
+                            </span>
                           ) : (
                             <MarkdownMessage
-                              content={msg.content}
+                              content={parsedAssistant ? parsedAssistant.answer : msg.content}
                               isStreaming={isLastStreamingAssistant}
                             />
                           )}
@@ -1526,6 +1633,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                             ? ` • ${msg.tokensPerSec.toFixed(1)} tok/s`
                             : ""}
                         </span>
+                        {msg.role === "assistant" && msg.finishReason === "length" && (
+                          <span
+                            data-testid="chat-length-limit-note"
+                            className="chat-length-limit-note"
+                          >
+                            (Stopped: max token limit reached)
+                          </span>
+                        )}
                       </div>
                     )}
                   </div>

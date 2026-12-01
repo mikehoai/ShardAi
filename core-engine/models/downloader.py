@@ -34,6 +34,7 @@ try:
         hf_hub_download,
         hf_hub_url,
         list_repo_files,
+        snapshot_download,
     )
     from huggingface_hub.utils import build_hf_headers  # type: ignore[import-not-found]
 except ImportError:
@@ -41,6 +42,7 @@ except ImportError:
     hf_hub_download = None
     hf_hub_url = None
     list_repo_files = None
+    snapshot_download = None
     build_hf_headers = None
 
 _ORIG_HF_HUB_DOWNLOAD = hf_hub_download
@@ -810,7 +812,10 @@ def compute_model_fingerprint(
         manifest = "|".join(f"{p.name}:{p.stat().st_size}" for p in weight_files)
         hasher.update(f"dir:{manifest}:".encode("utf-8"))
         for p in weight_files:
-            if p.suffix.lower() in (".safetensors", ".gguf") or p.name == "config.json":
+            if p.suffix.lower() in (".safetensors", ".gguf") or p.name in (
+                "config.json",
+                "model_index.json",
+            ):
                 _feed_file_prefix(
                     p,
                     min(FINGERPRINT_HEAD_BYTES, FINGERPRINT_CHUNK_BYTES),
@@ -1277,9 +1282,11 @@ class ModelDownloader:
             )
 
         if resolved.is_dir():
-            if not (resolved / "config.json").is_file():
+            if not (resolved / "config.json").is_file() and not (
+                resolved / "model_index.json"
+            ).is_file():
                 raise FileNotFoundError(
-                    f"Local model directory missing config.json: {resolved}"
+                    f"Local model directory missing config.json or model_index.json: {resolved}"
                 )
             return resolved
 
@@ -1512,6 +1519,86 @@ class ModelDownloader:
             p for p in model_dir.glob("*.safetensors") if p.is_file() and p.stat().st_size > 0
         )
         return cached_weights, start_layer, end_layer
+
+    async def ensure_diffusers_model_downloaded(
+        self,
+        repo_id: str,
+        on_event: Callable[[DownloadProgressEvent], None] | None = None,
+    ) -> Path:
+        """Download a Hugging Face `diffusers` image/video repository (`model_index.json`)."""
+        clean_repo = normalize_hf_repo_id(repo_id)
+        safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", clean_repo).strip("_")
+        if not safe_slug:
+            raise ValueError(f"Invalid Hugging Face Diffusers repo ID: '{repo_id}'")
+        target_dir = (self.models_dir / safe_slug).resolve()
+        if not target_dir.is_relative_to(self.models_dir):
+            raise PermissionError("Rejected Diffusers directory outside models directory.")
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        def _emit(evt: DownloadProgressEvent) -> None:
+            self._broadcast(evt)
+            if on_event is not None:
+                on_event(evt)
+
+        _emit(
+            DownloadProgressEvent(
+                model_id=repo_id,
+                status="checking",
+                progress_percent=5.0,
+                message=f"Inspecting Diffusers pipeline '{clean_repo}'...",
+            )
+        )
+
+        if (target_dir / "model_index.json").is_file() and any(
+            p.is_file() and p.stat().st_size > 0 for p in target_dir.rglob("*.safetensors")
+        ):
+            total_bytes = sum(p.stat().st_size for p in target_dir.rglob("*") if p.is_file())
+            _emit(
+                DownloadProgressEvent(
+                    model_id=repo_id,
+                    status="cached",
+                    progress_percent=100.0,
+                    downloaded_bytes=total_bytes,
+                    total_bytes=total_bytes,
+                    local_path=str(target_dir),
+                    message=f"Diffusers model '{clean_repo}' ready from ~/.shardai/models/{safe_slug}.",
+                )
+            )
+            return target_dir
+
+        if is_offline_mode() or snapshot_download is None:
+            raise RuntimeError(
+                "Online Hugging Face Diffusers download is disabled (`SHARDAI_OFFLINE_MODE=true`) "
+                "or `huggingface_hub` is not installed."
+            )
+
+        _emit(
+            DownloadProgressEvent(
+                model_id=repo_id,
+                status="downloading",
+                progress_percent=15.0,
+                message=f"Downloading Diffusers pipeline '{clean_repo}'...",
+            )
+        )
+        await asyncio.to_thread(
+            snapshot_download,
+            repo_id=clean_repo,
+            local_dir=str(target_dir),
+            ignore_patterns=["*.ckpt", "*.msgpack", "*.onnx", "*.onnx_data", "*.bin.index.json"],
+        )
+        total_bytes = sum(p.stat().st_size for p in target_dir.rglob("*") if p.is_file())
+        _emit(
+            DownloadProgressEvent(
+                model_id=repo_id,
+                status="completed",
+                progress_percent=100.0,
+                downloaded_bytes=total_bytes,
+                total_bytes=total_bytes,
+                local_path=str(target_dir),
+                message=f"Diffusers model '{clean_repo}' ready at ~/.shardai/models/{safe_slug}.",
+            )
+        )
+        return target_dir
 
     async def ensure_pytorch_shard_downloaded(
         self,
@@ -2856,6 +2943,14 @@ class ModelDownloader:
             best_gguf = select_best_gguf_filename(repo_files)
             if best_gguf is not None:
                 resolved_filename = best_gguf
+            elif "model_index.json" in repo_files:
+                diffusers_dir = await self.ensure_diffusers_model_downloaded(
+                    repo_id=repo_id,
+                    on_event=_emit,
+                )
+                self._resolved_mmproj_paths[model_id] = None
+                self._resolved_mmproj_paths[repo_id] = None
+                return DownloadedModelArtifacts(model_path=diffusers_dir, mmproj_path=None)
             elif "config.json" in repo_files:
                 pytorch_dir = await self.ensure_pytorch_shard_downloaded(
                     model_id=repo_id,
@@ -2868,7 +2963,7 @@ class ModelDownloader:
                 return DownloadedModelArtifacts(model_path=pytorch_dir, mmproj_path=None)
             else:
                 raise FileNotFoundError(
-                    f"No .gguf or Safetensors weights found in Hugging Face repo '{repo_id}'."
+                    f"No .gguf, Diffusers pipeline, or Safetensors weights found in Hugging Face repo '{repo_id}'."
                 )
 
         assert resolved_filename is not None

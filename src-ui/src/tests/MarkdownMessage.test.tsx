@@ -1,5 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { buildOpenAIMessagePayload } from "../components/ChatWindow";
 import {
   MarkdownMessage,
   parseBlocks,
@@ -167,5 +168,58 @@ describe("MarkdownMessage linear O(N) ATX heading parser (Issue #84)", () => {
       level: 1,
       text: "Streaming Title",
     });
+  });
+
+  it("renders generated images and videos cleanly with Download buttons while blocking unsafe SVG/JS URLs", () => {
+    const md = [
+      "![Generated Image (512x512)](http://127.0.0.1:8000/v1/media/gen_abcdef1234567890.png)",
+      "![Generated Video (384x256, 12 frames)](data:video/mp4;base64,AAAAIGZ0eXBpc29t)",
+      "![Blocked SVG](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)",
+      "![Blocked JS](javascript:alert(1))",
+    ].join("\n\n");
+
+    const { container } = render(<MarkdownMessage content={md} />);
+    const imgEl = screen.getByTestId("chat-generated-image") as HTMLImageElement;
+    expect(imgEl.getAttribute("src")).toBe(
+      "http://127.0.0.1:8000/v1/media/gen_abcdef1234567890.png"
+    );
+    const vidEl = screen.getByTestId("chat-generated-video") as HTMLVideoElement;
+    expect(vidEl.getAttribute("src")).toBe("data:video/mp4;base64,AAAAIGZ0eXBpc29t");
+    expect(vidEl.controls).toBe(true);
+
+    // Download buttons rendered without unsafe `<a href="data:...">` anchors
+    expect(screen.getAllByTestId("chat-media-download-btn")).toHaveLength(2);
+    expect(container.querySelector('a[href^="data:"]')).toBeNull();
+    expect(container.querySelectorAll("img")).toHaveLength(1);
+    expect(container.querySelectorAll("video")).toHaveLength(1);
+  });
+
+  it("packs multiple extracted video keyframes as ordered OpenAI image_url blocks", () => {
+    const payload = buildOpenAIMessagePayload("user", "Analyze this video clip", [
+      {
+        id: "att-vid-1",
+        name: "demo.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: 2_048_000,
+        kind: "video",
+        dataUrl: "data:image/jpeg;base64,FRAME1",
+        frameDataUrls: [
+          "data:image/jpeg;base64,FRAME1",
+          "data:image/jpeg;base64,FRAME2",
+          "data:image/jpeg;base64,FRAME3",
+        ],
+      },
+    ]);
+
+    expect(Array.isArray(payload.content)).toBe(true);
+    expect(payload.content).toEqual([
+      {
+        type: "text",
+        text: "Analyze this video clip\n\n[Attached video: demo.mp4 (2.0 MB)]",
+      },
+      { type: "image_url", image_url: { url: "data:image/jpeg;base64,FRAME1", detail: "auto" } },
+      { type: "image_url", image_url: { url: "data:image/jpeg;base64,FRAME2", detail: "auto" } },
+      { type: "image_url", image_url: { url: "data:image/jpeg;base64,FRAME3", detail: "auto" } },
+    ]);
   });
 });

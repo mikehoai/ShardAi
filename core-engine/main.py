@@ -32,15 +32,20 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 import uuid
 
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 import httpx
 from pydantic import ValidationError
 from starlette.background import BackgroundTask
 from starlette.responses import ContentStream
 from starlette.types import Receive, Scope, Send
 
+from models.chat_normalizer import (
+    ChatStreamNormalizer,
+    normalize_assistant_text,
+    sanitize_chat_messages_for_model,
+)
 from models.downloader import (
     DEFAULT_CATALOG_MODELS,
     GGUF_MAGIC,
@@ -58,7 +63,13 @@ from models.downloader import (
     sanitize_catalog_entries,
     sanitize_catalog_entry,
 )
+from models.media_generator import (
+    format_generated_media_markdown,
+    get_media_output_dir,
+    resolve_safe_media_file,
+)
 from models.shard_runner import ShardModelRunner, messages_contain_image
+from models.vision_projector import extract_image_urls_and_template_messages
 from p2p.discovery import ZEROCONF_AVAILABLE, is_zeroconf_enabled, zeroconf_discovery
 from p2p.mdns_discovery import (
     LanRoomBeacon,
@@ -104,6 +115,7 @@ from shard_engine.memory_manager import (
     get_system_memory_info,
 )
 from shard_engine.schemas import (
+    DEFAULT_CHAT_MAX_TOKENS,
     DEFAULT_PLACEHOLDER_NODE_IDS,
     MAX_MODEL_LAYERS,
     CatalogModelItem,
@@ -123,8 +135,10 @@ from shard_engine.schemas import (
     NodeState,
     NodeStatusResponse,
     OpenAIChatCompletionRequest,
+    OpenAIImageGenerationRequest,
     OpenAIModelListResponse,
     OpenAIModelObject,
+    OpenAIVideoGenerationRequest,
     PeerNodeInfo,
     PeerRole,
     RoomLobbyItem,
@@ -2315,6 +2329,7 @@ class LocalNodeRuntime:
                     messages=frame.messages,
                     temperature=frame.temperature,
                     stop_event=proxy_stop_event,
+                    _is_proxied_request=True,
                 )
             ) as token_stream:
                 async for _req_id, step_idx, token_id, token_text, is_eos in token_stream:
@@ -2547,10 +2562,11 @@ class LocalNodeRuntime:
         next_peer_initial: PeerNodeInfo | None = self.find_next_hop_peer(
             self.shard_layer_end
         )
-        if not has_image_attachments:
+        if not has_image_attachments and not getattr(self.model_runner, "is_media_model", False):
             self._raise_if_unsupported_gguf_sharding(next_peer_initial)
         if (
-            self.shard_layer_end < (self.total_layers - 1)
+            not getattr(self.model_runner, "is_media_model", False)
+            and self.shard_layer_end < (self.total_layers - 1)
             and next_peer_initial is None
         ):
             raise HTTPException(
@@ -2910,6 +2926,7 @@ class LocalNodeRuntime:
         messages: list[dict[str, Any]] | None = None,
         temperature: float = 0.7,
         stop_event: threading.Event | None = None,
+        _is_proxied_request: bool = False,
     ) -> AsyncIterator[tuple[str, int, int, str, bool]]:
         """Execute distributed P2P pipeline inference and yield `(request_id, step, token_id, text, is_eos)`."""
         has_images: bool = messages_contain_image(messages)
@@ -2938,10 +2955,31 @@ class LocalNodeRuntime:
             next_peer_initial: PeerNodeInfo | None = self.find_next_hop_peer(
                 self.shard_layer_end
             )
-            if not has_images:
+            if not has_images and not getattr(self.model_runner, "is_media_model", False):
                 self._raise_if_unsupported_gguf_sharding(next_peer_initial)
 
             request_id: str = str(uuid.uuid4())
+            if getattr(self.model_runner, "is_media_model", False):
+                ref_image_urls: list[str] = []
+                if messages:
+                    _, ref_image_urls = extract_image_urls_and_template_messages(
+                        messages, "<image>"
+                    )
+                async with self.get_compute_lock():
+                    artifact = await asyncio.to_thread(
+                        self.model_runner.generate_media,
+                        prompt=prompt,
+                        input_image_urls=ref_image_urls or None,
+                        stop_event=stop_event,
+                    )
+                md_output = format_generated_media_markdown(
+                    artifact,
+                    api_base_url=self.api_base_url,
+                    embed_inline_data_url=_is_proxied_request,
+                )
+                yield request_id, 0, 0, md_output, True
+                return
+
             token_queue: asyncio.Queue[DecodedTokenFrame] = asyncio.Queue(maxsize=64)
             self.pending_token_queues[request_id] = token_queue
             self.active_request_steps[request_id] = 0
@@ -2969,16 +3007,24 @@ class LocalNodeRuntime:
                 return
 
             try:
-                if messages_contain_image(messages):
+                use_sharded_vision_prefill = bool(
+                    has_images
+                    and messages
+                    and getattr(self.model_runner, "supports_sharded_vision", False)
+                )
+                if has_images and not use_sharded_vision_prefill:
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail=(
                             "Multimodal image attachments require single-node native vision execution "
-                            "and cannot be routed through multi-peer sharded text tokenization."
+                            "or an active Head-Node vision projector (mmproj) and cannot be flattened "
+                            "into text-only sharded token IDs."
                         ),
                     )
-                if messages and self.model_runner.is_real_model:
-                    token_ids: list[int] = await asyncio.to_thread(
+                if use_sharded_vision_prefill:
+                    token_ids: list[int] = []
+                elif messages and self.model_runner.is_real_model:
+                    token_ids = await asyncio.to_thread(
                         self.model_runner.tokenize_chat, messages
                     )
                 else:
@@ -2989,18 +3035,26 @@ class LocalNodeRuntime:
                     if stop_event is not None and stop_event.is_set():
                         break
                     self.active_request_steps[request_id] = step_idx
-                    step_input_ids: list[int] = (
-                        token_ids
-                        if (step_idx == 0 or not self.model_runner.is_real_model)
-                        else [token_ids[-1]]
-                    )
                     async with self.get_compute_lock():
-                        hidden_bytes, tensor_shape = await asyncio.to_thread(
-                            self.model_runner.forward_pass,
-                            step_input_ids,
-                            request_id=request_id,
-                            step_index=step_idx,
-                        )
+                        if step_idx == 0 and use_sharded_vision_prefill and messages is not None:
+                            hidden_bytes, tensor_shape = await asyncio.to_thread(
+                                self.model_runner.forward_multimodal_prefill,
+                                messages,
+                                request_id=request_id,
+                                approved_media_dir=get_media_output_dir(),
+                            )
+                        else:
+                            step_input_ids: list[int] = (
+                                token_ids
+                                if (step_idx == 0 or not self.model_runner.is_real_model)
+                                else [token_ids[-1]]
+                            )
+                            hidden_bytes, tensor_shape = await asyncio.to_thread(
+                                self.model_runner.forward_pass,
+                                step_input_ids,
+                                request_id=request_id,
+                                step_index=step_idx,
+                            )
 
                     next_peer: PeerNodeInfo | None = self.find_next_hop_peer(
                         self.shard_layer_end
@@ -5340,6 +5394,29 @@ def _build_swarm_not_ready_response() -> JSONResponse:
     )
 
 
+def _resolve_chat_finish_reason(
+    *,
+    normalizer_stopped: bool,
+    native_finish_reason: str | None,
+    completion_tokens: int,
+    last_step_idx: int,
+    max_tokens: int,
+    last_step_was_empty_eos: bool,
+) -> Literal["stop", "length"]:
+    """Determine OpenAI `finish_reason` (`"stop"` vs `"length"` when hitting `max_tokens` / `n_ctx`)."""
+    if normalizer_stopped:
+        return "stop"
+    if native_finish_reason == "length":
+        return "length"
+    if native_finish_reason == "stop":
+        return "stop"
+    if not last_step_was_empty_eos and (
+        completion_tokens >= max_tokens or last_step_idx >= (max_tokens - 1)
+    ):
+        return "length"
+    return "stop"
+
+
 @app.post("/v1/chat/completions", response_model=None)
 async def openai_chat_completions(
     request: OpenAIChatCompletionRequest,
@@ -5355,77 +5432,102 @@ async def openai_chat_completions(
         return _build_swarm_not_ready_response()
 
     prompt_text: str = _extract_prompt_from_messages(request.messages)
-    chat_messages: list[dict[str, Any]] = _extract_chat_messages_dicts(request.messages)
+    raw_chat_messages: list[dict[str, Any]] = _extract_chat_messages_dicts(request.messages)
+    chat_messages: list[dict[str, Any]] = (
+        sanitize_chat_messages_for_model(raw_chat_messages) or raw_chat_messages
+    )
     has_images: bool = messages_contain_image(chat_messages)
 
     # Validate Head Node role & downstream peer availability BEFORE committing HTTP 200 SSE
     runtime.validate_pipeline_preflight(has_image_attachments=has_images)
 
-    max_tokens: int = request.max_tokens or 256
+    max_tokens: int = request.max_tokens or DEFAULT_CHAT_MAX_TOKENS
     temperature: float = request.temperature if request.temperature is not None else 0.7
     completion_id: str = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created_ts: int = int(time.time())
     served_model: str = request.model or runtime.model_id or "shardai-p2p-model"
 
     if has_images:
+        is_media_runner = bool(
+            runtime.model_runner is not None
+            and getattr(runtime.model_runner, "is_media_model", False)
+        )
+        can_proxy_vision_to_head = bool(
+            is_media_runner
+            or runtime.modality in ("vision", "multimodal")
+            or bool(runtime.mmproj_path)
+        )
         if runtime.model_runner is not None and not runtime.model_runner.is_head_node:
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={
-                    "error": {
-                        "message": (
-                            f"Model '{served_model}' cannot process image or vision attachments while "
-                            "running on a non-Head sharded peer. Multimodal vision inference "
-                            "requires single-node (Solo) Head execution."
-                        ),
-                        "type": "invalid_request_error",
-                        "param": "messages",
-                        "code": "vision_sharded_mode_not_supported",
-                    }
-                },
+            if not can_proxy_vision_to_head:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "error": {
+                            "message": (
+                                f"Model '{served_model}' cannot process image or vision attachments while "
+                                "running on a non-Head text-only peer."
+                            ),
+                            "type": "invalid_request_error",
+                            "param": "messages",
+                            "code": "vision_sharded_mode_not_supported",
+                        }
+                    },
+                )
+        else:
+            if runtime.model_runner is None or not runtime.model_runner.has_vision_support:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "error": {
+                            "message": (
+                                f"Model '{served_model}' does not support image or vision attachments "
+                                "(no vision projector loaded). Please switch to a Vision/Multimodal "
+                                "model (e.g. Qwen2.5-VL, Gemma 3 Vision, MiniCPM-V) or remove the image attachment."
+                            ),
+                            "type": "invalid_request_error",
+                            "param": "messages",
+                            "code": "model_vision_not_supported",
+                        }
+                    },
+                )
+            has_sharded_vision = bool(
+                getattr(runtime.model_runner, "supports_sharded_vision", False)
             )
-        if runtime.model_runner is None or not runtime.model_runner.has_vision_support:
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={
-                    "error": {
-                        "message": (
-                            f"Model '{served_model}' does not support image or vision attachments "
-                            "(no vision projector loaded). Please switch to a Vision/Multimodal "
-                            "model (e.g. Qwen2.5-VL, Gemma 3 Vision, MiniCPM-V) or remove the image attachment."
-                        ),
-                        "type": "invalid_request_error",
-                        "param": "messages",
-                        "code": "model_vision_not_supported",
-                    }
-                },
-            )
-        if (
-            not runtime.model_runner.has_native_llama
-            or runtime.find_next_hop_peer(runtime.shard_layer_end) is not None
-        ):
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={
-                    "error": {
-                        "message": (
-                            f"Model '{served_model}' cannot process image or vision attachments while "
-                            "running in multi-peer sharded pipeline mode. Multimodal vision inference "
-                            "currently requires single-node (Solo) native GGUF execution so image embeddings "
-                            "are projected directly by the vision encoder without text-only fallback."
-                        ),
-                        "type": "invalid_request_error",
-                        "param": "messages",
-                        "code": "vision_sharded_mode_not_supported",
-                    }
-                },
-            )
+            if (
+                not is_media_runner
+                and not has_sharded_vision
+                and (
+                    not runtime.model_runner.has_native_llama
+                    or runtime.find_next_hop_peer(runtime.shard_layer_end) is not None
+                )
+            ):
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "error": {
+                            "message": (
+                                f"Model '{served_model}' cannot process image or vision attachments while "
+                                "running in multi-peer sharded pipeline mode without an active vision projector. "
+                                "Multimodal vision inference requires single-node (Solo) native GGUF execution "
+                                "or a Head Node with an mmproj vision encoder."
+                            ),
+                            "type": "invalid_request_error",
+                            "param": "messages",
+                            "code": "vision_sharded_mode_not_supported",
+                        }
+                    },
+                )
 
     if request.stream:
         stream_stop_event: threading.Event = threading.Event()
 
         async def _openai_sse_stream() -> AsyncIterator[str]:
             streamed_completion_tokens = 0
+            last_step_idx = -1
+            last_step_was_empty_eos = False
+            normalizer = ChatStreamNormalizer()
+            if runtime.model_runner is not None:
+                runtime.model_runner.last_native_finish_reason = None
             # Emit initial assistant role delta chunk per OpenAI streaming spec
             role_chunk = json.dumps(
                 {
@@ -5472,30 +5574,39 @@ async def openai_chat_completions(
                             finished_task = next_task
                             next_task = None
                             try:
-                                _req_id, _step, _tok_id, token_text, _is_eos = (
+                                _req_id, step_idx, _tok_id, token_text, is_eos = (
                                     finished_task.result()
                                 )
                             except StopAsyncIteration:
                                 break
+                            last_step_idx = step_idx
                             if not token_text:
+                                if is_eos:
+                                    last_step_was_empty_eos = True
                                 continue
+                            last_step_was_empty_eos = False
                             streamed_completion_tokens += 1
-                            content_chunk = json.dumps(
-                                {
-                                    "id": completion_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created_ts,
-                                    "model": served_model,
-                                    "choices": [
-                                        {
-                                            "index": 0,
-                                            "delta": {"content": token_text},
-                                            "finish_reason": None,
-                                        }
-                                    ],
-                                }
-                            )
-                            yield f"data: {content_chunk}\n\n"
+                            clean_delta = normalizer.feed(token_text)
+                            if clean_delta:
+                                content_chunk = json.dumps(
+                                    {
+                                        "id": completion_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created_ts,
+                                        "model": served_model,
+                                        "choices": [
+                                            {
+                                                "index": 0,
+                                                "delta": {"content": clean_delta},
+                                                "finish_reason": None,
+                                            }
+                                        ],
+                                    }
+                                )
+                                yield f"data: {content_chunk}\n\n"
+                            if normalizer.stopped:
+                                stream_stop_event.set()
+                                break
                     finally:
                         if next_task is not None and not next_task.done():
                             next_task.cancel()
@@ -5503,6 +5614,24 @@ async def openai_chat_completions(
                                 await next_task
                             except (BaseException, asyncio.CancelledError):
                                 pass
+                    tail_delta = normalizer.flush()
+                    if tail_delta:
+                        tail_chunk = json.dumps(
+                            {
+                                "id": completion_id,
+                                "object": "chat.completion.chunk",
+                                "created": created_ts,
+                                "model": served_model,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"content": tail_delta},
+                                        "finish_reason": None,
+                                    }
+                                ],
+                            }
+                        )
+                        yield f"data: {tail_chunk}\n\n"
             except asyncio.CancelledError:
                 stream_stop_event.set()
                 raise
@@ -5561,6 +5690,18 @@ async def openai_chat_completions(
                 stream_stop_event.set()
 
             prompt_token_count: int = max(1, len(prompt_text.split()))
+            stream_finish_reason = _resolve_chat_finish_reason(
+                normalizer_stopped=normalizer.stopped,
+                native_finish_reason=(
+                    getattr(runtime.model_runner, "last_native_finish_reason", None)
+                    if runtime.model_runner is not None
+                    else None
+                ),
+                completion_tokens=streamed_completion_tokens,
+                last_step_idx=last_step_idx,
+                max_tokens=max_tokens,
+                last_step_was_empty_eos=last_step_was_empty_eos,
+            )
             stop_chunk = json.dumps(
                 {
                     "id": completion_id,
@@ -5571,7 +5712,7 @@ async def openai_chat_completions(
                         {
                             "index": 0,
                             "delta": {},
-                            "finish_reason": "stop",
+                            "finish_reason": stream_finish_reason,
                         }
                     ],
                     "usage": {
@@ -5595,8 +5736,14 @@ async def openai_chat_completions(
             on_close=stream_stop_event.set,
         )
 
-    # Non-streaming completion: aggregate tokens from P2P pipeline
+    # Non-streaming completion: aggregate tokens from P2P pipeline with universal stop boundary
     collected_tokens: list[str] = []
+    non_stream_last_step_idx: int = -1
+    non_stream_last_empty_eos: bool = False
+    non_stream_stop_event: threading.Event = threading.Event()
+    non_stream_normalizer = ChatStreamNormalizer()
+    if runtime.model_runner is not None:
+        runtime.model_runner.last_native_finish_reason = None
     try:
         async with aclosing(
             runtime.stream_p2p_pipeline_tokens(
@@ -5605,13 +5752,23 @@ async def openai_chat_completions(
                 compress_activations=True,
                 messages=chat_messages,
                 temperature=temperature,
+                stop_event=non_stream_stop_event,
             )
         ) as token_stream:
-            async for _req_id, _step, _tok_id, token_text, _is_eos in token_stream:
+            async for _req_id, step_idx, _tok_id, token_text, is_eos in token_stream:
+                non_stream_last_step_idx = step_idx
                 if not token_text:
+                    if is_eos:
+                        non_stream_last_empty_eos = True
                     continue
+                non_stream_last_empty_eos = False
                 collected_tokens.append(token_text)
+                non_stream_normalizer.feed(token_text)
+                if non_stream_normalizer.stopped:
+                    non_stream_stop_event.set()
+                    break
     except asyncio.CancelledError:
+        non_stream_stop_event.set()
         raise
     except HTTPException as exc:
         logger.warning(
@@ -5662,9 +5819,26 @@ async def openai_chat_completions(
             },
         )
 
-    full_text: str = "".join(collected_tokens).strip()
+    raw_joined: str = "".join(collected_tokens)
+    normalized_full, _ = normalize_assistant_text(
+        raw_joined,
+        wrap_orphan_close_think=True,
+    )
+    full_text: str = normalized_full.strip()
     prompt_token_count: int = max(1, len(prompt_text.split()))
     completion_token_count: int = len(collected_tokens)
+    non_stream_finish_reason = _resolve_chat_finish_reason(
+        normalizer_stopped=non_stream_normalizer.stopped,
+        native_finish_reason=(
+            getattr(runtime.model_runner, "last_native_finish_reason", None)
+            if runtime.model_runner is not None
+            else None
+        ),
+        completion_tokens=completion_token_count,
+        last_step_idx=non_stream_last_step_idx,
+        max_tokens=max_tokens,
+        last_step_was_empty_eos=non_stream_last_empty_eos,
+    )
 
     return {
         "id": completion_id,
@@ -5678,7 +5852,7 @@ async def openai_chat_completions(
                     "role": "assistant",
                     "content": full_text,
                 },
-                "finish_reason": "stop",
+                "finish_reason": non_stream_finish_reason,
             }
         ],
         "usage": {
@@ -5686,6 +5860,207 @@ async def openai_chat_completions(
             "completion_tokens": completion_token_count,
             "total_tokens": prompt_token_count + completion_token_count,
         },
+    }
+
+
+def _parse_dimensions_spec(size_str: str, default_w: int, default_h: int) -> tuple[int, int]:
+    """Parse `'WxH'` dimension string with safe `[128, 2048]` bounds."""
+    match = re.match(r"^\s*(\d{2,4})\s*[xX]\s*(\d{2,4})\s*$", size_str or "")
+    if not match:
+        return default_w, default_h
+    w = max(128, min(2048, int(match.group(1))))
+    h = max(128, min(2048, int(match.group(2))))
+    return w - (w % 8), h - (h % 8)
+
+
+@app.get("/v1/media/{filename}", response_model=None)
+async def get_generated_media(filename: str, request: Request) -> Response:
+    """Serve generated PNG/MP4 media artifacts from `~/.shardai/media` with HTTP Range support."""
+    media_path = resolve_safe_media_file(filename)
+    if media_path is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media artifact not found.")
+
+    ext = media_path.suffix.lower()
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
+    }
+    media_type = mime_map.get(ext, "application/octet-stream")
+    file_size = media_path.stat().st_size
+
+    range_header = request.headers.get("range")
+    if range_header and range_header.strip().lower().startswith("bytes=") and file_size > 0:
+        spec = range_header.strip()[6:].split(",", 1)[0].strip()
+        start_str, _, end_str = spec.partition("-")
+        try:
+            start = int(start_str) if start_str else 0
+            end = int(end_str) if end_str else (file_size - 1)
+        except ValueError:
+            start, end = 0, file_size - 1
+        start = max(0, min(start, file_size - 1))
+        end = max(start, min(end, file_size - 1))
+        chunk_len = end - start + 1
+        with media_path.open("rb") as fh:
+            fh.seek(start)
+            data = fh.read(chunk_len)
+        return Response(
+            content=data,
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type=media_type,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Content-Length": str(len(data)),
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+
+    return FileResponse(
+        path=str(media_path),
+        media_type=media_type,
+        headers={"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.post("/v1/images/generations", response_model=None)
+async def openai_images_generations(
+    request: OpenAIImageGenerationRequest,
+    _token: str = Depends(verify_openai_bearer_token),
+) -> JSONResponse | dict[str, Any]:
+    """OpenAI-compatible Image Generation endpoint (`POST /v1/images/generations`)."""
+    if not runtime.is_swarm_ready:
+        return _build_swarm_not_ready_response()
+    runtime.validate_pipeline_preflight()
+    if runtime.model_runner is None or not getattr(runtime.model_runner, "is_media_model", False):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "error": {
+                    "message": (
+                        f"Active model '{runtime.model_id}' is not an image/video generation model. "
+                        "Select an image model (e.g. FLUX.1, Stable Diffusion 3.5, SDXL) first."
+                    ),
+                    "type": "invalid_request_error",
+                    "code": "model_not_image_generator",
+                }
+            },
+        )
+    if not runtime.model_runner.is_head_node:
+        # Proxy via Head Node and extract generated media URL/data URI
+        chunks: list[str] = []
+        async with aclosing(
+            runtime.stream_p2p_pipeline_tokens(prompt=request.prompt, max_tokens=64)
+        ) as proxied:
+            async for _req_id, _step, _tid, text, _eos in proxied:
+                if text:
+                    chunks.append(text)
+        md = "".join(chunks)
+        m = re.search(r"!\[[^\]]*\]\(([^)]+)\)", md)
+        url_out = m.group(1) if m else md
+        return {"created": int(time.time()), "data": [{"url": url_out}]}
+
+    import base64
+
+    width, height = _parse_dimensions_spec(request.size, 512, 512)
+    items: list[dict[str, Any]] = []
+    for _ in range(request.n):
+        async with runtime.get_compute_lock():
+            artifact = await asyncio.to_thread(
+                runtime.model_runner.generate_media,
+                prompt=request.prompt,
+                negative_prompt=request.negative_prompt,
+                width=width,
+                height=height,
+                num_inference_steps=request.steps,
+                guidance_scale=request.guidance_scale,
+            )
+        if request.response_format == "b64_json":
+            b64 = base64.b64encode(artifact.file_path.read_bytes()).decode("ascii")
+            items.append({"b64_json": b64})
+        else:
+            items.append({"url": f"{runtime.api_base_url}/media/{artifact.filename}"})
+    return {"created": int(time.time()), "data": items}
+
+
+@app.post("/v1/videos/generations", response_model=None)
+async def openai_videos_generations(
+    request: OpenAIVideoGenerationRequest,
+    _token: str = Depends(verify_openai_bearer_token),
+) -> JSONResponse | dict[str, Any]:
+    """Video Generation endpoint (`POST /v1/videos/generations`) for T2V and I2V models."""
+    if not runtime.is_swarm_ready:
+        return _build_swarm_not_ready_response()
+    runtime.validate_pipeline_preflight()
+    if runtime.model_runner is None or not getattr(runtime.model_runner, "is_media_model", False):
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "error": {
+                    "message": (
+                        f"Active model '{runtime.model_id}' is not a video generation model. "
+                        "Select a video model (e.g. Wan 2.1, CogVideoX, LTX-Video) first."
+                    ),
+                    "type": "invalid_request_error",
+                    "code": "model_not_video_generator",
+                }
+            },
+        )
+    if not runtime.model_runner.is_head_node:
+        msgs: list[dict[str, Any]] | None = None
+        if request.image_url:
+            msgs = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": request.prompt},
+                        {"type": "image_url", "image_url": {"url": request.image_url}},
+                    ],
+                }
+            ]
+        chunks: list[str] = []
+        async with aclosing(
+            runtime.stream_p2p_pipeline_tokens(
+                prompt=request.prompt, max_tokens=64, messages=msgs
+            )
+        ) as proxied:
+            async for _req_id, _step, _tid, text, _eos in proxied:
+                if text:
+                    chunks.append(text)
+        md = "".join(chunks)
+        m = re.search(r"!\[[^\]]*\]\(([^)]+)\)", md)
+        url_out = m.group(1) if m else md
+        return {"created": int(time.time()), "data": [{"url": url_out, "mime_type": "video/mp4"}]}
+
+    width, height = _parse_dimensions_spec(request.size, 480, 320)
+    ref_imgs = [request.image_url] if request.image_url else None
+    async with runtime.get_compute_lock():
+        artifact = await asyncio.to_thread(
+            runtime.model_runner.generate_media,
+            prompt=request.prompt,
+            negative_prompt=request.negative_prompt,
+            input_image_urls=ref_imgs,
+            width=width,
+            height=height,
+            num_inference_steps=request.steps,
+            num_frames=request.num_frames,
+            guidance_scale=request.guidance_scale,
+        )
+    return {
+        "created": int(time.time()),
+        "data": [
+            {
+                "url": f"{runtime.api_base_url}/media/{artifact.filename}",
+                "mime_type": artifact.mime_type,
+                "width": artifact.width,
+                "height": artifact.height,
+                "num_frames": artifact.num_frames,
+            }
+        ],
     }
 
 

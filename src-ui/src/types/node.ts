@@ -181,6 +181,7 @@ export interface ChatAttachmentItem {
   sizeBytes: number;
   kind: ChatAttachmentKind;
   dataUrl?: string;
+  frameDataUrls?: string[];
   textContent?: string;
   previewUrl?: string;
 }
@@ -199,5 +200,6 @@ export interface ChatMessageItem {
   tokenCount?: number;
   thinkingTokenCount?: number;
   tokensPerSec?: number;
+  finishReason?: string;
   createdAt: number;
 }

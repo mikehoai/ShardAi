@@ -35,9 +35,9 @@ MAGIC_HEADER: bytes = b"SHRD"
 MAX_UNCOMPRESSED_TENSOR_BYTES: int = 64 * 1024 * 1024
 
 # Safety caps for proxied inference control frames
-MAX_INFERENCE_REQUEST_PAYLOAD_BYTES: int = 2 * 1024 * 1024
+MAX_INFERENCE_REQUEST_PAYLOAD_BYTES: int = 32 * 1024 * 1024
 MAX_INFERENCE_ERROR_BYTES: int = 16 * 1024
-MAX_PROXIED_TOKENS: int = 4096
+MAX_PROXIED_TOKENS: int = 8192
 
 # Automatically compress hidden states >= 32 KB or whenever socket RTT indicates congestion
 DEFAULT_COMPRESSION_THRESHOLD_BYTES: int = 32 * 1024
@@ -926,7 +926,7 @@ def serialize_inference_request(
     requester_port: int,
     prompt: str,
     messages: list[dict[str, Any]] | None = None,
-    max_tokens: int = 256,
+    max_tokens: int = 2048,
     temperature: float = DEFAULT_TEMPERATURE,
     compress_activations: bool = True,
     requester_peer_id: str | None = None,
