@@ -238,13 +238,33 @@ class ShardModelRunner:
             if candidate.is_dir() and (candidate / "config.json").is_file():
                 self._init_pytorch_shard_from_dir(candidate)
             elif candidate.is_file() and candidate.suffix.lower() == ".gguf":
-                if (
-                    not (self.is_head_node and self.is_tail_node)
-                    and can_load_gguf_pytorch_shard(candidate)
-                ):
+                is_multinode = not (self.is_head_node and self.is_tail_node)
+                if is_multinode and can_load_gguf_pytorch_shard(candidate):
                     self._init_pytorch_shard_from_gguf(candidate)
                 elif candidate.stat().st_size > 1_048_576:
-                    self._init_llama_cpp(str(candidate), self.n_layers)
+                    if is_multinode:
+                        logger.warning(
+                            "Multi-node GGUF '%s' (layers %d..%d/%d) is unsupported by PyTorch "
+                            "layer sharding; falling back to llama_cpp.",
+                            candidate.name,
+                            self.shard_layer_start,
+                            self.shard_layer_end,
+                            self.total_layers,
+                        )
+                    try:
+                        self._init_llama_cpp(str(candidate), self.n_layers)
+                    except Exception:
+                        if is_multinode and self._native_handle is None:
+                            logger.warning(
+                                "Multi-node GGUF '%s' fallback to llama_cpp failed (_native_handle is None).",
+                                candidate.name,
+                            )
+                        raise
+                    if is_multinode and self._native_handle is None:
+                        logger.warning(
+                            "Multi-node GGUF '%s' fallback to llama_cpp completed without a native handle (_native_handle is None).",
+                            candidate.name,
+                        )
 
     @property
     def is_real_model(self) -> bool:

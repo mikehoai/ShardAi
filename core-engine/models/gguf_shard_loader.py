@@ -66,7 +66,18 @@ from models.gguf_reader import (
 logger = logging.getLogger("shardai.models.gguf_shard_loader")
 
 SUPPORTED_GGUF_ARCHITECTURES: frozenset[str] = frozenset(
-    {"llama", "mistral", "qwen2", "qwen3", "gemma2", "gemma3", "phi3"}
+    {
+        "llama",
+        "mistral",
+        "qwen2",
+        "qwen2vl",
+        "qwen25vl",
+        "qwen3",
+        "qwen3vl",
+        "gemma2",
+        "gemma3",
+        "phi3",
+    }
 )
 
 _MAX_GGUF_KV_COUNT = 100_000
@@ -566,13 +577,32 @@ def can_load_gguf_pytorch_shard(
     gguf_path: Path,
     approved_roots: Sequence[Path] | None = None,
 ) -> bool:
-    """Return True iff `gguf_path` is a valid GGUF v2/v3 with a supported architecture."""
+    """Return True iff `gguf_path` is a valid dense decoder GGUF v2/v3 with a supported architecture."""
     try:
         index = read_gguf_header_and_tensors(gguf_path, approved_roots=approved_roots)
     except Exception:
         return False
     arch = str(index.metadata.get("general.architecture") or "").strip().lower()
-    return index.tensor_count > 0 and arch in SUPPORTED_GGUF_ARCHITECTURES
+    if index.tensor_count <= 0 or arch not in SUPPORTED_GGUF_ARCHITECTURES:
+        return False
+
+    required_meta_keys = (
+        f"{arch}.block_count",
+        f"{arch}.embedding_length",
+        f"{arch}.feed_forward_length",
+        f"{arch}.attention.head_count",
+    )
+    for key in required_meta_keys:
+        raw = index.metadata.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)) or int(raw) <= 0:
+            return False
+
+    tensors = index.tensors
+    if "token_embd.weight" not in tensors or "output_norm.weight" not in tensors:
+        return False
+    if "blk.0.attn_q.weight" not in tensors and "blk.0.attn_qkv.weight" not in tensors:
+        return False
+    return True
 
 
 def _read_gguf_tokens_list(index: GgufFileIndex) -> list[str]:
@@ -1926,7 +1956,10 @@ def _build_layer_from_gguf(
             eps=cfg.rms_norm_eps,
         )
 
-    if arch == "phi3" and f"{prefix}.attn_qkv.weight" in index.tensors:
+    if (
+        (arch == "phi3" or f"{prefix}.attn_q.weight" not in index.tensors)
+        and f"{prefix}.attn_qkv.weight" in index.tensors
+    ):
         attn.qkv_proj = _make_linear_from_gguf(
             f, index, f"{prefix}.attn_qkv.weight", f"{prefix}.attn_qkv.bias"
         )
