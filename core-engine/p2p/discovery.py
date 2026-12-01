@@ -75,6 +75,8 @@ def _beacon_to_txt(beacon: LanRoomBeacon) -> dict[str, str]:
     normalized_modality = normalize_beacon_modality(beacon.modality)
     if normalized_modality is not None:
         txt["modality"] = normalized_modality
+    if beacon.room_auth_token:
+        txt["room_auth_token"] = beacon.room_auth_token
     return txt
 
 
@@ -173,7 +175,8 @@ class ZeroconfLanDiscovery:
             return
         addresses = info.parsed_addresses(IPVersion.V4Only)
         is_new = name not in self._peers
-        self._peers[name] = {
+        raw_auth_token = txt.get("room_auth_token", "").strip()
+        peer_entry: dict[str, Any] = {
             "node_id": node_id,
             "room_id": txt.get("room_id") or "public",
             "model": txt.get("model", ""),
@@ -189,6 +192,9 @@ class ZeroconfLanDiscovery:
             "ip_address": addresses[0] if addresses else "127.0.0.1",
             "source": "zeroconf",
         }
+        if raw_auth_token:
+            peer_entry["room_auth_token"] = raw_auth_token
+        self._peers[name] = peer_entry
         if is_new:
             logger.info(
                 "LAN peer discovered via zeroconf: %s @ %s (room=%s)",

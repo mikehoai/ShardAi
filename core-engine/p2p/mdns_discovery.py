@@ -5,7 +5,10 @@ without requiring internet access to the central Cloudflare Signaling Server.
 """
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
+import hashlib
+import hmac
 import json
 import logging
 import socket
@@ -31,6 +34,90 @@ def normalize_beacon_modality(value: Any) -> str | None:
     return cleaned if cleaned in VALID_BEACON_MODALITIES else None
 
 
+def _parse_strict_beacon_int(value: Any) -> int | None:
+    """Parse an integer beacon field strictly, rejecting booleans and non-integral values."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            return int(cleaned, 10)
+        except ValueError:
+            return None
+    return None
+
+
+def compute_lan_beacon_auth_token(
+    room_key_hash: str,
+    *,
+    room_id: str,
+    node_id: str,
+    model: str,
+    p2p_port: int,
+    shard_layer_start: int,
+    shard_layer_end: int,
+) -> str:
+    """Compute an HMAC-SHA256 authentication tag for a private-room LAN beacon."""
+    if not isinstance(room_key_hash, str) or not room_key_hash.strip():
+        raise ValueError("room_key_hash must be a non-empty string")
+    normalized_key = room_key_hash.strip().encode("utf-8")
+    canonical_payload = json.dumps(
+        [
+            "SHARDAI_LAN_BEACON_AUTH_V1",
+            room_id,
+            node_id,
+            model,
+            int(p2p_port),
+            int(shard_layer_start),
+            int(shard_layer_end),
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hmac.new(normalized_key, canonical_payload, hashlib.sha256).hexdigest()
+
+
+def verify_lan_beacon_auth_token(beacon: dict[str, Any], room_key_hash: str) -> bool:
+    """Verify a LAN beacon's HMAC-SHA256 `room_auth_token` against `room_key_hash`."""
+    if not isinstance(beacon, Mapping):
+        return False
+    if not isinstance(room_key_hash, str) or not room_key_hash.strip():
+        return False
+    token = beacon.get("room_auth_token")
+    if not isinstance(token, str) or not token.strip():
+        return False
+    room_id = beacon.get("room_id")
+    node_id = beacon.get("node_id")
+    model = beacon.get("model")
+    if (
+        not isinstance(room_id, str)
+        or not room_id.strip()
+        or not isinstance(node_id, str)
+        or not node_id.strip()
+        or not isinstance(model, str)
+    ):
+        return False
+    p2p_port = _parse_strict_beacon_int(beacon.get("p2p_port"))
+    shard_layer_start = _parse_strict_beacon_int(beacon.get("shard_layer_start"))
+    shard_layer_end = _parse_strict_beacon_int(beacon.get("shard_layer_end"))
+    if p2p_port is None or shard_layer_start is None or shard_layer_end is None:
+        return False
+    expected = compute_lan_beacon_auth_token(
+        room_key_hash,
+        room_id=room_id,
+        node_id=node_id,
+        model=model,
+        p2p_port=p2p_port,
+        shard_layer_start=shard_layer_start,
+        shard_layer_end=shard_layer_end,
+    )
+    return hmac.compare_digest(token.strip(), expected)
+
+
 @dataclass(frozen=True, slots=True)
 class LanRoomBeacon:
     """Room metadata advertised over LAN mDNS multicast (never includes secret keys)."""
@@ -48,6 +135,7 @@ class LanRoomBeacon:
     role: str = "primary"
     modality: str | None = None
     announced_to_cloud: bool = False
+    room_auth_token: str | None = None
 
 
 class _MdnsResponderProtocol(asyncio.DatagramProtocol):
@@ -80,6 +168,8 @@ class _MdnsResponderProtocol(asyncio.DatagramProtocol):
         normalized_modality = normalize_beacon_modality(self.beacon.modality)
         if normalized_modality is not None:
             payload["modality"] = normalized_modality
+        if self.beacon.room_auth_token:
+            payload["room_auth_token"] = self.beacon.room_auth_token
         reply_payload = json.dumps(payload).encode("utf-8")
         try:
             self.transport.sendto(reply_payload, addr)
@@ -188,7 +278,7 @@ class LanMdnsService:
 
         # Include local active beacon if advertising on this host
         if self._active_beacon is not None and not self._active_beacon.is_unlisted:
-            discovered[f"{self._active_beacon.room_id}:{self._active_beacon.node_id}"] = {
+            local_beacon_entry: dict[str, Any] = {
                 "node_id": self._active_beacon.node_id,
                 "room_id": self._active_beacon.room_id,
                 "model": self._active_beacon.model,
@@ -203,6 +293,11 @@ class LanMdnsService:
                 "announced_to_cloud": self._active_beacon.announced_to_cloud,
                 "ip_address": "127.0.0.1",
             }
+            if self._active_beacon.room_auth_token:
+                local_beacon_entry["room_auth_token"] = self._active_beacon.room_auth_token
+            discovered[f"{self._active_beacon.room_id}:{self._active_beacon.node_id}"] = (
+                local_beacon_entry
+            )
 
         def _probe_interface(bind_ip: str | None) -> list[dict[str, Any]]:
             found: list[dict[str, Any]] = []
