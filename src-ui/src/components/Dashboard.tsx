@@ -1122,6 +1122,7 @@ export const Dashboard: React.FC = () => {
       roomId: string;
       networkMode: NetworkMode;
       roomKey?: string | null;
+      allowSsdOffload?: boolean;
     },
     mmprojFilename?: string | null
   ): Promise<void> => {
@@ -1202,6 +1203,9 @@ export const Dashboard: React.FC = () => {
         if (roomContext.roomKey) {
           params.set("room_key", roomContext.roomKey);
         }
+      }
+      if (roomContext?.allowSsdOffload) {
+        params.set("allow_ssd_offload", "true");
       }
 
       const response = await fetch(
@@ -1493,6 +1497,7 @@ export const Dashboard: React.FC = () => {
           roomId: targetRoom,
           networkMode: targetMode,
           roomKey: targetKey || null,
+          allowSsdOffload,
         },
         targetMmprojFilename
       );

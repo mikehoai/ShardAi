@@ -353,15 +353,60 @@ def _skip_large_string_array_fast(f: BinaryIO, count: int) -> None:
             f.seek(slen, 1)
 
 
-def _read_single_gguf_part(gguf_path: Path) -> GgufFileIndex:
+class _BoundedBinaryReader:
+    """Read-only `BinaryIO` wrapper enforcing an upper byte offset limit on reads and seeks."""
+
+    def __init__(self, stream: BinaryIO, limit_bytes: int) -> None:
+        self._stream: BinaryIO = stream
+        self._limit: int = max(0, int(limit_bytes))
+
+    def tell(self) -> int:
+        return int(self._stream.tell())
+
+    def read(self, size: int = -1) -> bytes:
+        pos = self.tell()
+        if pos >= self._limit:
+            return b""
+        remaining = self._limit - pos
+        to_read = remaining if size < 0 else min(int(size), remaining)
+        if to_read <= 0:
+            return b""
+        return self._stream.read(to_read)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        if whence == 0:
+            target = int(offset)
+        elif whence == 1:
+            target = self.tell() + int(offset)
+        else:
+            raise ValueError(f"Unsupported seek whence={whence} in _BoundedBinaryReader")
+        if target < 0 or target > self._limit:
+            raise EOFError(
+                f"Unexpected EOF seeking GGUF header to {target} (downloaded prefix={self._limit})"
+            )
+        return int(self._stream.seek(target, 0))
+
+
+def _read_single_gguf_part(
+    gguf_path: Path,
+    *,
+    logical_file_size: int | None = None,
+    header_bytes_limit: int | None = None,
+) -> GgufFileIndex:
     """Parse one GGUF v2/v3 file's header metadata and tensor table with strict bounds checks."""
     if not gguf_path.is_file():
         raise FileNotFoundError(f"GGUF file not found: {gguf_path}")
-    file_size = gguf_path.stat().st_size
-    if file_size < 24:
+    disk_size = gguf_path.stat().st_size
+    file_size = int(logical_file_size) if logical_file_size is not None else disk_size
+    if file_size < 24 or disk_size < 24:
         raise ValueError(f"GGUF file too small ({file_size} bytes): {gguf_path}")
 
-    with gguf_path.open("rb") as f:
+    with gguf_path.open("rb") as raw_f:
+        f: Any = (
+            _BoundedBinaryReader(raw_f, min(disk_size, int(header_bytes_limit)))
+            if header_bytes_limit is not None
+            else raw_f
+        )
         header = f.read(24)
         if len(header) < 24 or header[:4] != _GGUF_MAGIC:
             raise ValueError("Invalid GGUF magic header")
@@ -603,6 +648,136 @@ def can_load_gguf_pytorch_shard(
     if "blk.0.attn_q.weight" not in tensors and "blk.0.attn_qkv.weight" not in tensors:
         return False
     return True
+
+
+def _coalesce_byte_intervals(
+    intervals: Sequence[tuple[int, int]],
+    *,
+    upper_bound: int,
+    merge_gap_bytes: int = 1_048_576,
+) -> list[tuple[int, int]]:
+    """Normalize, clamp to `[0, upper_bound)`, and merge overlapping/nearby byte intervals."""
+    if upper_bound <= 0:
+        return []
+    cleaned: list[tuple[int, int]] = []
+    for raw_start, raw_end in intervals:
+        s = max(0, min(int(raw_start), upper_bound))
+        e = max(s, min(int(raw_end), upper_bound))
+        if e > s:
+            cleaned.append((s, e))
+    if not cleaned:
+        return []
+    cleaned.sort(key=lambda item: (item[0], item[1]))
+    gap = max(0, int(merge_gap_bytes))
+    merged: list[tuple[int, int]] = [cleaned[0]]
+    for start, end in cleaned[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + gap:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def compute_gguf_shard_byte_ranges(
+    index: GgufFileIndex,
+    shard_layer_start: int,
+    shard_layer_end: int,
+    *,
+    min_prefix_bytes: int = 10 * 1024 * 1024,
+    merge_gap_bytes: int = 1_048_576,
+) -> tuple[dict[Path, list[tuple[int, int]]], int, bool]:
+    """Compute exact coalesced `[start, end)` byte intervals per part file for `[start..end]`.
+
+    Always includes:
+    - Part 1 `[0, max(min_prefix_bytes, part1.data_offset))` so GGUF header, tokenizer vocab,
+      and SHA-256 `compute_model_fingerprint` match the full file bit-for-bit.
+    - Split parts `2..N` `[0, part_k.data_offset)` so multi-part header indexing works.
+    - Assigned transformer decoder blocks `blk.{idx}.*` for `idx in clamped_start..clamped_end`.
+    - `token_embd.weight` on Head (or tied-embedding Tail), and `output_norm.weight` /
+      `output.weight` on Tail.
+
+    Returns `(intervals_by_part, total_layers, is_full_model)`.
+    """
+    arch = str(index.metadata.get("general.architecture") or "").strip().lower()
+    if arch not in SUPPORTED_GGUF_ARCHITECTURES:
+        raise ValueError(f"Unsupported GGUF architecture for sharding: '{arch}'")
+
+    cfg = _build_model_config_from_gguf(index)
+    total_layers = cfg.num_hidden_layers
+    clamped_start = max(0, min(int(shard_layer_start), total_layers - 1))
+    clamped_end = max(clamped_start, min(int(shard_layer_end), total_layers - 1))
+    is_head = clamped_start == 0
+    is_tail = clamped_end >= (total_layers - 1)
+    is_full = is_head and is_tail
+
+    part_sizes: dict[Path, int] = {}
+    part_data_offsets: dict[Path, int] = {}
+    for idx_part, part_path in enumerate(index.part_paths):
+        p_size = part_path.stat().st_size if part_path.is_file() else index.file_size
+        part_sizes[part_path] = int(p_size)
+        part_data_offsets[part_path] = index.data_offset if idx_part == 0 else 4096
+
+    for t_info in index.tensors.values():
+        t_part = t_info.file_path if t_info.file_path is not None else index.path
+        if t_info.data_offset is not None:
+            part_data_offsets[t_part] = max(
+                part_data_offsets.get(t_part, 0),
+                int(t_info.data_offset),
+            )
+
+    if is_full:
+        return (
+            {
+                part_path: ([(0, size)] if size > 0 else [])
+                for part_path, size in part_sizes.items()
+            },
+            total_layers,
+            True,
+        )
+
+    raw_by_part: dict[Path, list[tuple[int, int]]] = {
+        part_path: [] for part_path in index.part_paths
+    }
+    for idx_part, part_path in enumerate(index.part_paths):
+        p_size = part_sizes[part_path]
+        d_off = part_data_offsets.get(part_path, index.data_offset)
+        prefix_target = max(int(min_prefix_bytes), d_off) if idx_part == 0 else max(4096, d_off)
+        if p_size > 0:
+            raw_by_part[part_path].append((0, min(p_size, prefix_target)))
+
+    def _add_tensor(t_info: GgufTensorInfo) -> None:
+        t_part = t_info.file_path if t_info.file_path is not None else index.path
+        d_off = t_info.data_offset if t_info.data_offset is not None else index.data_offset
+        t_start = int(d_off) + int(t_info.rel_offset)
+        t_end = t_start + int(t_info.nbytes)
+        if t_end > t_start:
+            raw_by_part.setdefault(t_part, []).append((t_start, t_end))
+
+    layer_prefixes = tuple(f"blk.{idx}." for idx in range(clamped_start, clamped_end + 1))
+    has_output_weight = "output.weight" in index.tensors
+
+    for name, t_info in index.tensors.items():
+        if name.startswith(layer_prefixes):
+            _add_tensor(t_info)
+        elif name == "token_embd.weight":
+            if is_head or (is_tail and not has_output_weight):
+                _add_tensor(t_info)
+        elif name in ("output_norm.weight", "output.weight"):
+            if is_tail:
+                _add_tensor(t_info)
+        elif not name.startswith("blk.") and int(t_info.nbytes) <= 262_144:
+            _add_tensor(t_info)
+
+    coalesced: dict[Path, list[tuple[int, int]]] = {
+        part_path: _coalesce_byte_intervals(
+            intervals,
+            upper_bound=part_sizes.get(part_path, 0),
+            merge_gap_bytes=merge_gap_bytes,
+        )
+        for part_path, intervals in raw_by_part.items()
+    }
+    return coalesced, total_layers, False
 
 
 def _read_gguf_tokens_list(index: GgufFileIndex) -> list[str]:

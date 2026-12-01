@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any
 
+from models.downloader import is_partial_gguf_shard
 from models.gguf_shard_loader import (
     GgufSimpleKVCache,
     can_load_gguf_pytorch_shard,
@@ -242,6 +243,11 @@ class ShardModelRunner:
                 if is_multinode and can_load_gguf_pytorch_shard(candidate):
                     self._init_pytorch_shard_from_gguf(candidate)
                 elif candidate.stat().st_size > 1_048_576:
+                    if is_partial_gguf_shard(candidate):
+                        raise RuntimeError(
+                            f"GGUF file '{candidate.name}' is a partial layer shard; "
+                            "full weights must be downloaded before running Solo full-model inference."
+                        )
                     if is_multinode:
                         logger.warning(
                             "Multi-node GGUF '%s' (layers %d..%d/%d) is unsupported by PyTorch "
