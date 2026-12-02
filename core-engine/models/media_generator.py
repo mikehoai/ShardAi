@@ -917,11 +917,21 @@ def format_generated_media_markdown(
         if artifact.media_kind == "image"
         else f"Generated Video ({artifact.width}x{artifact.height}, {artifact.num_frames} frames)"
     )
-    if embed_inline_data_url and artifact.file_path.is_file():
+    if embed_inline_data_url:
+        if not artifact.file_path.is_file():
+            raise FileNotFoundError(
+                f"Generated media artifact missing for inline P2P delivery: {artifact.file_path}"
+            )
         size_bytes = artifact.file_path.stat().st_size
-        if 0 < size_bytes <= MAX_INLINE_P2P_MEDIA_BYTES:
-            b64 = base64.b64encode(artifact.file_path.read_bytes()).decode("ascii")
-            return f"![{label}](data:{artifact.mime_type};base64,{b64})"
+        if size_bytes <= 0:
+            raise ValueError("Generated media artifact is empty.")
+        if size_bytes > MAX_INLINE_P2P_MEDIA_BYTES:
+            raise ValueError(
+                f"Generated media artifact ({size_bytes} bytes) exceeds inline limit "
+                f"({MAX_INLINE_P2P_MEDIA_BYTES} bytes)."
+            )
+        b64 = base64.b64encode(artifact.file_path.read_bytes()).decode("ascii")
+        return f"![{label}](data:{artifact.mime_type};base64,{b64})"
 
     base = api_base_url.rstrip("/")
     return f"![{label}]({base}/media/{artifact.filename})"

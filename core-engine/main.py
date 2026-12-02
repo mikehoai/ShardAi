@@ -10,6 +10,7 @@ Security & Architecture Notes:
 """
 
 import asyncio
+import base64
 from collections import deque
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, closing
@@ -64,8 +65,10 @@ from models.downloader import (
     sanitize_catalog_entry,
 )
 from models.media_generator import (
+    MAX_INLINE_P2P_MEDIA_BYTES,
     format_generated_media_markdown,
     get_media_output_dir,
+    prune_media_directory,
     resolve_safe_media_file,
 )
 from models.shard_runner import ShardModelRunner, messages_contain_image
@@ -89,6 +92,7 @@ from p2p.relay_client import RelayClient
 from p2p.serializer import (
     AUTO_BF16_WIRE_MIN_BYTES,
     AUTO_INT8_WIRE_MIN_BYTES,
+    MAX_P2P_MEDIA_STREAM_CHUNK_BYTES,
     MAX_PROXIED_TOKENS,
     ActivationFrame,
     DecodedTokenFrame,
@@ -808,6 +812,50 @@ def _normalize_rtt_ms(rtt_ms: Any) -> float | None:
     if not math.isfinite(numeric_rtt):
         return None
     return numeric_rtt
+
+
+MAX_P2P_MEDIA_ARTIFACT_BYTES: int = 128 * 1024 * 1024
+
+_MIME_TO_MEDIA_EXT: dict[str, str] = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+}
+
+
+def _read_bounded_p2p_media_bytes(file_path: Path) -> tuple[bytes, int]:
+    """Read a generated media artifact if present, non-empty, and within P2P safety bounds."""
+    if not file_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Generated media artifact file is missing.",
+        )
+    file_size = file_path.stat().st_size
+    if file_size <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Generated media artifact file is empty.",
+        )
+    if file_size > MAX_P2P_MEDIA_ARTIFACT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=(
+                f"Generated media artifact ({file_size} bytes) exceeds P2P "
+                f"transfer limit ({MAX_P2P_MEDIA_ARTIFACT_BYTES} bytes)."
+            ),
+        )
+    return file_path.read_bytes(), file_size
+
+
+def _chunk_str(text: str, chunk_size: int) -> list[str]:
+    """Split `text` into bounded slices of at most `chunk_size` characters."""
+    if not text:
+        return [""]
+    size = max(1, chunk_size)
+    return [text[i : i + size] for i in range(0, len(text), size)]
 
 
 class LocalNodeRuntime:
@@ -2373,6 +2421,7 @@ class LocalNodeRuntime:
                     messages=frame.messages,
                     temperature=frame.temperature,
                     stop_event=proxy_stop_event,
+                    media_params=frame.media_params,
                     _is_proxied_request=True,
                 )
             ) as token_stream:
@@ -2826,6 +2875,7 @@ class LocalNodeRuntime:
         messages: list[dict[str, Any]] | None = None,
         temperature: float = 0.7,
         stop_event: threading.Event | None = None,
+        media_params: dict[str, Any] | None = None,
     ) -> AsyncIterator[tuple[str, int, int, str, bool]]:
         """Proxy an inference request from a non-Head node to an authorized Head Node peer."""
         head_peers = self.find_head_node_peers()
@@ -2847,7 +2897,7 @@ class LocalNodeRuntime:
         proxy_request_id: str = str(uuid.uuid4())
         proxy_queue: asyncio.Queue[
             DecodedTokenFrame | InferenceErrorFrame | InferenceHeartbeatFrame
-        ] = asyncio.Queue(maxsize=64)
+        ] = asyncio.Queue(maxsize=1024)
         self.pending_proxy_queues[proxy_request_id] = proxy_queue
 
         try:
@@ -2873,6 +2923,7 @@ class LocalNodeRuntime:
                     temperature=temperature,
                     compress_activations=compress_activations,
                     requester_peer_id=self.node_id,
+                    media_params=media_params,
                 )
                 try:
                     await self.send_frame_to_peer(
@@ -2970,12 +3021,37 @@ class LocalNodeRuntime:
         messages: list[dict[str, Any]] | None = None,
         temperature: float = 0.7,
         stop_event: threading.Event | None = None,
+        media_params: dict[str, Any] | None = None,
         _is_proxied_request: bool = False,
     ) -> AsyncIterator[tuple[str, int, int, str, bool]]:
         """Execute distributed P2P pipeline inference and yield `(request_id, step, token_id, text, is_eos)`."""
         has_images: bool = messages_contain_image(messages)
         self.validate_pipeline_preflight(has_image_attachments=has_images)
         assert self.model_runner is not None
+
+        if media_params is not None:
+            if not getattr(self.model_runner, "is_media_model", False):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Active model '{self.model_id}' is not a generative media model."
+                    ),
+                )
+            expected_kind = media_params.get("media_kind")
+            actual_kind = getattr(self.model_runner, "media_kind", None)
+            if expected_kind is not None and actual_kind != expected_kind:
+                error_code = (
+                    "model_not_image_generator"
+                    if expected_kind == "image"
+                    else "model_not_video_generator"
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Active model '{self.model_id}' is a '{actual_kind}' generator, "
+                        f"not a '{expected_kind}' generator ({error_code})."
+                    ),
+                )
 
         if not self.model_runner.is_head_node:
             async with aclosing(
@@ -2986,6 +3062,7 @@ class LocalNodeRuntime:
                     messages=messages,
                     temperature=temperature,
                     stop_event=stop_event,
+                    media_params=media_params,
                 )
             ) as proxied_stream:
                 async for item in proxied_stream:
@@ -3009,6 +3086,80 @@ class LocalNodeRuntime:
                     _, ref_image_urls = extract_image_urls_and_template_messages(
                         messages, "<image>"
                     )
+                count = int(media_params.get("n", 1)) if media_params else 1
+                width = media_params.get("width") if media_params else None
+                height = media_params.get("height") if media_params else None
+                negative_prompt = (
+                    media_params.get("negative_prompt") if media_params else None
+                )
+                steps = media_params.get("steps") if media_params else None
+                guidance_scale = (
+                    media_params.get("guidance_scale") if media_params else None
+                )
+                num_frames = media_params.get("num_frames") if media_params else None
+
+                if media_params is not None:
+                    step_idx = 0
+                    for item_idx in range(count):
+                        if stop_event is not None and stop_event.is_set():
+                            return
+                        async with self.get_compute_lock():
+                            artifact = await asyncio.to_thread(
+                                self.model_runner.generate_media,
+                                prompt=prompt,
+                                negative_prompt=negative_prompt,
+                                input_image_urls=ref_image_urls or None,
+                                width=width,
+                                height=height,
+                                num_inference_steps=steps,
+                                num_frames=num_frames,
+                                guidance_scale=guidance_scale,
+                                stop_event=stop_event,
+                            )
+                        raw_bytes, file_size = _read_bounded_p2p_media_bytes(
+                            artifact.file_path
+                        )
+                        b64_str = base64.b64encode(raw_bytes).decode("ascii")
+                        del raw_bytes
+                        b64_chunks = _chunk_str(b64_str, MAX_P2P_MEDIA_STREAM_CHUNK_BYTES)
+                        del b64_str
+                        start_env = json.dumps(
+                            {
+                                "type": "media_start",
+                                "index": item_idx,
+                                "count": count,
+                                "media_kind": artifact.media_kind,
+                                "mime_type": artifact.mime_type,
+                                "width": artifact.width,
+                                "height": artifact.height,
+                                "num_frames": artifact.num_frames,
+                                "byte_length": file_size,
+                                "total_chunks": len(b64_chunks),
+                            },
+                            separators=(",", ":"),
+                        )
+                        yield request_id, step_idx, 0, start_env, False
+                        step_idx += 1
+                        for chunk_idx, chunk_data in enumerate(b64_chunks):
+                            chunk_env = json.dumps(
+                                {
+                                    "type": "media_chunk",
+                                    "index": item_idx,
+                                    "chunk_index": chunk_idx,
+                                    "data": chunk_data,
+                                },
+                                separators=(",", ":"),
+                            )
+                            yield request_id, step_idx, 0, chunk_env, False
+                            step_idx += 1
+                        end_env = json.dumps(
+                            {"type": "media_end", "index": item_idx},
+                            separators=(",", ":"),
+                        )
+                        yield request_id, step_idx, 0, end_env, item_idx == (count - 1)
+                        step_idx += 1
+                    return
+
                 async with self.get_compute_lock():
                     artifact = await asyncio.to_thread(
                         self.model_runner.generate_media,
@@ -3016,10 +3167,46 @@ class LocalNodeRuntime:
                         input_image_urls=ref_image_urls or None,
                         stop_event=stop_event,
                     )
+                if _is_proxied_request:
+                    raw_bytes, file_size = _read_bounded_p2p_media_bytes(
+                        artifact.file_path
+                    )
+                    if file_size <= MAX_INLINE_P2P_MEDIA_BYTES:
+                        del raw_bytes
+                        md_output = format_generated_media_markdown(
+                            artifact,
+                            api_base_url=self.api_base_url,
+                            embed_inline_data_url=True,
+                        )
+                    else:
+                        label = (
+                            f"Generated Image ({artifact.width}x{artifact.height})"
+                            if artifact.media_kind == "image"
+                            else f"Generated Video ({artifact.width}x{artifact.height}, {artifact.num_frames} frames)"
+                        )
+                        b64_str = base64.b64encode(raw_bytes).decode("ascii")
+                        del raw_bytes
+                        md_output = (
+                            f"![{label}](data:{artifact.mime_type};base64,{b64_str})"
+                        )
+                        del b64_str
+                    md_chunks = _chunk_str(md_output, MAX_P2P_MEDIA_STREAM_CHUNK_BYTES)
+                    del md_output
+                    last_chunk_idx = len(md_chunks) - 1
+                    for chunk_idx, md_chunk in enumerate(md_chunks):
+                        yield (
+                            request_id,
+                            chunk_idx,
+                            0,
+                            md_chunk,
+                            chunk_idx == last_chunk_idx,
+                        )
+                    return
+
                 md_output = format_generated_media_markdown(
                     artifact,
                     api_base_url=self.api_base_url,
-                    embed_inline_data_url=_is_proxied_request,
+                    embed_inline_data_url=False,
                 )
                 yield request_id, 0, 0, md_output, True
                 return
@@ -5570,6 +5757,10 @@ async def openai_chat_completions(
             streamed_completion_tokens = 0
             last_step_idx = -1
             last_step_was_empty_eos = False
+            is_media_stream = bool(
+                runtime.model_runner is not None
+                and getattr(runtime.model_runner, "is_media_model", False)
+            )
             normalizer = ChatStreamNormalizer()
             if runtime.model_runner is not None:
                 runtime.model_runner.last_native_finish_reason = None
@@ -5631,7 +5822,11 @@ async def openai_chat_completions(
                                 continue
                             last_step_was_empty_eos = False
                             streamed_completion_tokens += 1
-                            clean_delta = normalizer.feed(token_text)
+                            clean_delta = (
+                                token_text
+                                if is_media_stream
+                                else normalizer.feed(token_text)
+                            )
                             if clean_delta:
                                 content_chunk = json.dumps(
                                     {
@@ -5649,7 +5844,7 @@ async def openai_chat_completions(
                                     }
                                 )
                                 yield f"data: {content_chunk}\n\n"
-                            if normalizer.stopped:
+                            if not is_media_stream and normalizer.stopped:
                                 stream_stop_event.set()
                                 break
                     finally:
@@ -5659,7 +5854,7 @@ async def openai_chat_completions(
                                 await next_task
                             except (BaseException, asyncio.CancelledError):
                                 pass
-                    tail_delta = normalizer.flush()
+                    tail_delta = "" if is_media_stream else normalizer.flush()
                     if tail_delta:
                         tail_chunk = json.dumps(
                             {
@@ -5786,6 +5981,10 @@ async def openai_chat_completions(
     non_stream_last_step_idx: int = -1
     non_stream_last_empty_eos: bool = False
     non_stream_stop_event: threading.Event = threading.Event()
+    is_media_completion = bool(
+        runtime.model_runner is not None
+        and getattr(runtime.model_runner, "is_media_model", False)
+    )
     non_stream_normalizer = ChatStreamNormalizer()
     if runtime.model_runner is not None:
         runtime.model_runner.last_native_finish_reason = None
@@ -5808,10 +6007,11 @@ async def openai_chat_completions(
                     continue
                 non_stream_last_empty_eos = False
                 collected_tokens.append(token_text)
-                non_stream_normalizer.feed(token_text)
-                if non_stream_normalizer.stopped:
-                    non_stream_stop_event.set()
-                    break
+                if not is_media_completion:
+                    non_stream_normalizer.feed(token_text)
+                    if non_stream_normalizer.stopped:
+                        non_stream_stop_event.set()
+                        break
     except asyncio.CancelledError:
         non_stream_stop_event.set()
         raise
@@ -5865,11 +6065,14 @@ async def openai_chat_completions(
         )
 
     raw_joined: str = "".join(collected_tokens)
-    normalized_full, _ = normalize_assistant_text(
-        raw_joined,
-        wrap_orphan_close_think=True,
-    )
-    full_text: str = normalized_full.strip()
+    if is_media_completion:
+        full_text = raw_joined.strip()
+    else:
+        normalized_full, _ = normalize_assistant_text(
+            raw_joined,
+            wrap_orphan_close_think=True,
+        )
+        full_text = normalized_full.strip()
     prompt_token_count: int = max(1, len(prompt_text.split()))
     completion_token_count: int = len(collected_tokens)
     non_stream_finish_reason = _resolve_chat_finish_reason(
@@ -5972,6 +6175,131 @@ async def get_generated_media(filename: str, request: Request) -> Response:
     )
 
 
+async def _collect_proxied_media_artifacts(
+    *,
+    prompt: str,
+    media_params: dict[str, Any],
+    messages: list[dict[str, Any]] | None = None,
+) -> list[tuple[dict[str, Any], str, bytes]]:
+    """Collect structured JSON + chunked base64 media artifacts from a proxied Head stream."""
+    in_flight: dict[int, dict[str, Any]] = {}
+    completed: list[tuple[dict[str, Any], str, bytes]] = []
+    expected_count: int = int(media_params.get("n", 1))
+
+    async with aclosing(
+        runtime.stream_p2p_pipeline_tokens(
+            prompt=prompt,
+            max_tokens=64,
+            messages=messages,
+            media_params=media_params,
+        )
+    ) as proxied:
+        async for _req_id, _step, _tid, text, _eos in proxied:
+            if not text:
+                continue
+            try:
+                envelope = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Malformed proxied media envelope from Head Node: {exc}",
+                ) from exc
+            if not isinstance(envelope, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Proxied media envelope from Head Node must be a JSON object.",
+                )
+
+            env_type = envelope.get("type")
+            idx_raw = envelope.get("index")
+            if isinstance(idx_raw, bool) or not isinstance(idx_raw, int) or idx_raw < 0:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Proxied media envelope is missing a valid integer 'index'.",
+                )
+
+            if env_type == "media_start":
+                if "count" in envelope and not isinstance(envelope["count"], bool):
+                    expected_count = int(envelope["count"])
+                in_flight[idx_raw] = {"meta": envelope, "chunks": []}
+            elif env_type == "media_chunk":
+                state = in_flight.get(idx_raw)
+                if state is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Received media_chunk for uninitialized artifact index {idx_raw}.",
+                    )
+                chunk_idx = envelope.get("chunk_index")
+                chunk_data = envelope.get("data")
+                if chunk_idx != len(state["chunks"]) or not isinstance(chunk_data, str):
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Out-of-order or invalid media_chunk for artifact {idx_raw}.",
+                    )
+                state["chunks"].append(chunk_data)
+            elif env_type == "media_end":
+                state = in_flight.pop(idx_raw, None)
+                if state is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Received media_end for uninitialized artifact index {idx_raw}.",
+                    )
+                meta = state["meta"]
+                total_chunks = meta.get("total_chunks")
+                if total_chunks is not None and len(state["chunks"]) != total_chunks:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=(
+                            f"Incomplete proxied media artifact {idx_raw}: "
+                            f"expected {total_chunks} chunks, got {len(state['chunks'])}."
+                        ),
+                    )
+                b64_str = "".join(state["chunks"])
+                state["chunks"].clear()
+                try:
+                    raw_bytes = base64.b64decode(b64_str, validate=True)
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=f"Invalid base64 payload for proxied media artifact {idx_raw}: {exc}",
+                    ) from exc
+                byte_length = meta.get("byte_length")
+                if isinstance(byte_length, int) and len(raw_bytes) != byte_length:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail=(
+                            f"Byte length mismatch for proxied media artifact {idx_raw}: "
+                            f"expected {byte_length}, got {len(raw_bytes)}."
+                        ),
+                    )
+                completed.append((meta, b64_str, raw_bytes))
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Unsupported proxied media envelope type: {env_type!r}",
+                )
+
+    if in_flight or len(completed) != expected_count:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                f"Incomplete proxied media response from Head Node: "
+                f"expected {expected_count} artifact(s), received {len(completed)}."
+            ),
+        )
+    return completed
+
+
+def _save_proxied_media_file(raw_bytes: bytes, mime_type: str, default_ext: str) -> str:
+    """Persist a proxied media artifact into this peer's `media_dir` and return its filename."""
+    media_dir = get_media_output_dir()
+    prune_media_directory(media_dir)
+    ext = _MIME_TO_MEDIA_EXT.get(mime_type.lower().strip(), default_ext)
+    local_filename = f"gen_{secrets.token_hex(16)}{ext}"
+    (media_dir / local_filename).write_bytes(raw_bytes)
+    return local_filename
+
+
 @app.post("/v1/images/generations", response_model=None)
 async def openai_images_generations(
     request: OpenAIImageGenerationRequest,
@@ -5981,13 +6309,17 @@ async def openai_images_generations(
     if not runtime.is_swarm_ready:
         return _build_swarm_not_ready_response()
     runtime.validate_pipeline_preflight()
-    if runtime.model_runner is None or not getattr(runtime.model_runner, "is_media_model", False):
+    if (
+        runtime.model_runner is None
+        or not getattr(runtime.model_runner, "is_media_model", False)
+        or getattr(runtime.model_runner, "media_kind", None) != "image"
+    ):
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={
                 "error": {
                     "message": (
-                        f"Active model '{runtime.model_id}' is not an image/video generation model. "
+                        f"Active model '{runtime.model_id}' is not an image generation model. "
                         "Select an image model (e.g. FLUX.1, Stable Diffusion 3.5, SDXL) first."
                     ),
                     "type": "invalid_request_error",
@@ -5995,24 +6327,35 @@ async def openai_images_generations(
                 }
             },
         )
-    if not runtime.model_runner.is_head_node:
-        # Proxy via Head Node and extract generated media URL/data URI
-        chunks: list[str] = []
-        async with aclosing(
-            runtime.stream_p2p_pipeline_tokens(prompt=request.prompt, max_tokens=64)
-        ) as proxied:
-            async for _req_id, _step, _tid, text, _eos in proxied:
-                if text:
-                    chunks.append(text)
-        md = "".join(chunks)
-        m = re.search(r"!\[[^\]]*\]\(([^)]+)\)", md)
-        url_out = m.group(1) if m else md
-        return {"created": int(time.time()), "data": [{"url": url_out}]}
-
-    import base64
 
     width, height = _parse_dimensions_spec(request.size, 512, 512)
-    items: list[dict[str, Any]] = []
+    if not runtime.model_runner.is_head_node:
+        artifacts = await _collect_proxied_media_artifacts(
+            prompt=request.prompt,
+            media_params={
+                "media_kind": "image",
+                "n": request.n,
+                "width": width,
+                "height": height,
+                "negative_prompt": request.negative_prompt,
+                "steps": request.steps,
+                "guidance_scale": request.guidance_scale,
+            },
+        )
+        items: list[dict[str, Any]] = []
+        for meta, b64_str, raw_bytes in artifacts:
+            if request.response_format == "b64_json":
+                items.append({"b64_json": b64_str})
+            else:
+                local_filename = _save_proxied_media_file(
+                    raw_bytes,
+                    str(meta.get("mime_type") or "image/png"),
+                    default_ext=".png",
+                )
+                items.append({"url": f"{runtime.api_base_url}/media/{local_filename}"})
+        return {"created": int(time.time()), "data": items}
+
+    items = []
     for _ in range(request.n):
         async with runtime.get_compute_lock():
             artifact = await asyncio.to_thread(
@@ -6041,7 +6384,11 @@ async def openai_videos_generations(
     if not runtime.is_swarm_ready:
         return _build_swarm_not_ready_response()
     runtime.validate_pipeline_preflight()
-    if runtime.model_runner is None or not getattr(runtime.model_runner, "is_media_model", False):
+    if (
+        runtime.model_runner is None
+        or not getattr(runtime.model_runner, "is_media_model", False)
+        or getattr(runtime.model_runner, "media_kind", None) != "video"
+    ):
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
             content={
@@ -6055,6 +6402,8 @@ async def openai_videos_generations(
                 }
             },
         )
+
+    width, height = _parse_dimensions_spec(request.size, 480, 320)
     if not runtime.model_runner.is_head_node:
         msgs: list[dict[str, Any]] | None = None
         if request.image_url:
@@ -6067,21 +6416,40 @@ async def openai_videos_generations(
                     ],
                 }
             ]
-        chunks: list[str] = []
-        async with aclosing(
-            runtime.stream_p2p_pipeline_tokens(
-                prompt=request.prompt, max_tokens=64, messages=msgs
-            )
-        ) as proxied:
-            async for _req_id, _step, _tid, text, _eos in proxied:
-                if text:
-                    chunks.append(text)
-        md = "".join(chunks)
-        m = re.search(r"!\[[^\]]*\]\(([^)]+)\)", md)
-        url_out = m.group(1) if m else md
-        return {"created": int(time.time()), "data": [{"url": url_out, "mime_type": "video/mp4"}]}
+        artifacts = await _collect_proxied_media_artifacts(
+            prompt=request.prompt,
+            messages=msgs,
+            media_params={
+                "media_kind": "video",
+                "n": 1,
+                "width": width,
+                "height": height,
+                "negative_prompt": request.negative_prompt,
+                "steps": request.steps,
+                "guidance_scale": request.guidance_scale,
+                "num_frames": request.num_frames,
+            },
+        )
+        meta, _b64_str, raw_bytes = artifacts[0]
+        mime_type = str(meta.get("mime_type") or "video/mp4")
+        local_filename = _save_proxied_media_file(
+            raw_bytes,
+            mime_type,
+            default_ext=".mp4",
+        )
+        return {
+            "created": int(time.time()),
+            "data": [
+                {
+                    "url": f"{runtime.api_base_url}/media/{local_filename}",
+                    "mime_type": mime_type,
+                    "width": int(meta.get("width") or width),
+                    "height": int(meta.get("height") or height),
+                    "num_frames": int(meta.get("num_frames") or (request.num_frames or 1)),
+                }
+            ],
+        }
 
-    width, height = _parse_dimensions_spec(request.size, 480, 320)
     ref_imgs = [request.image_url] if request.image_url else None
     async with runtime.get_compute_lock():
         artifact = await asyncio.to_thread(
