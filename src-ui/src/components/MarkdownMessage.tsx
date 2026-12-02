@@ -387,6 +387,41 @@ function isSafeLinkUrl(rawUrl: string): boolean {
 
 const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
 const SAFE_DATA_VIDEO_RE = /^data:video\/(?:mp4|webm);base64,[A-Za-z0-9+/=\s]+$/i;
+const SAFE_LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
+  "127.0.0.1",
+  "localhost",
+  "[::1]",
+  "::1",
+]);
+const SAFE_LOOPBACK_MEDIA_PATH_RE =
+  /^\/v1\/media\/[A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp|gif|mp4|webm)$/i;
+
+/** Return true only for credential-free loopback URLs targeting `/v1/media/<safe-file>`. */
+export function isSafeLoopbackMediaUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  if (parsed.username || parsed.password) {
+    return false;
+  }
+  if (!SAFE_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    return false;
+  }
+  if (parsed.pathname.includes("..")) {
+    return false;
+  }
+  return SAFE_LOOPBACK_MEDIA_PATH_RE.test(parsed.pathname);
+}
 
 export function classifySafeMediaEmbedUrl(
   rawUrl: string,
@@ -404,12 +439,13 @@ export function classifySafeMediaEmbedUrl(
   }
   const lowered = trimmed.toLowerCase();
   if (lowered.startsWith("https://") || lowered.startsWith("http://")) {
-    const cleanPath = lowered.split("?", 1)[0].split("#", 1)[0];
+    if (!isSafeLoopbackMediaUrl(trimmed)) {
+      return null;
+    }
+    const cleanPath = new URL(trimmed).pathname.toLowerCase();
     if (
       cleanPath.endsWith(".mp4") ||
       cleanPath.endsWith(".webm") ||
-      cleanPath.endsWith(".mov") ||
-      cleanPath.endsWith(".m4v") ||
       altText.toLowerCase().includes("generated video")
     ) {
       return "video";
@@ -419,15 +455,22 @@ export function classifySafeMediaEmbedUrl(
   return null;
 }
 
-function triggerMediaDownload(url: string, defaultFilename: string): void {
+/** Trigger a media download strictly for validated base64 data URLs or safe loopback `/v1/media/` URLs. */
+export function triggerMediaDownload(url: string, defaultFilename: string): void {
   if (typeof document === "undefined" || !document.body) {
     return;
   }
-  if (url.toLowerCase().startsWith("data:")) {
-    const commaIdx = url.indexOf(",");
+  const trimmed = url.trim();
+  const isSafeData = SAFE_DATA_IMAGE_RE.test(trimmed) || SAFE_DATA_VIDEO_RE.test(trimmed);
+  const isSafeLoopback = isSafeLoopbackMediaUrl(trimmed);
+  if (!isSafeData && !isSafeLoopback) {
+    return;
+  }
+  if (isSafeData) {
+    const commaIdx = trimmed.indexOf(",");
     if (commaIdx === -1) return;
-    const header = url.slice(0, commaIdx);
-    const b64 = url.slice(commaIdx + 1).replace(/\s+/g, "");
+    const header = trimmed.slice(0, commaIdx);
+    const b64 = trimmed.slice(commaIdx + 1).replace(/\s+/g, "");
     const mimeMatch = /^data:([^;]+)/i.exec(header);
     const mime = mimeMatch ? mimeMatch[1] : "application/octet-stream";
     try {
@@ -450,9 +493,8 @@ function triggerMediaDownload(url: string, defaultFilename: string): void {
     return;
   }
   const anchor = document.createElement("a");
-  anchor.href = url;
+  anchor.href = trimmed;
   anchor.download = defaultFilename;
-  anchor.target = "_blank";
   anchor.rel = "noopener noreferrer";
   document.body.appendChild(anchor);
   anchor.click();
