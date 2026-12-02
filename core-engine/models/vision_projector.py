@@ -30,6 +30,7 @@ from models.chat_normalizer import sanitize_chat_messages_for_model
 logger = logging.getLogger("shardai.models.vision_projector")
 
 MAX_DECODED_IMAGE_BYTES: int = 32 * 1024 * 1024  # 32 MiB per decoded image/frame
+MAX_ENCODED_IMAGE_B64_CHARS: int = ((MAX_DECODED_IMAGE_BYTES + 2) // 3) * 4 + 4096
 MAX_VISION_ATTACHMENTS_PER_TURN: int = 16
 
 
@@ -53,6 +54,13 @@ def decode_safe_image_data_url(
                 "Unsupported image_url data URI format; expected base64-encoded data:image/*."
             )
         b64_payload = cleaned[header_sep + 1 :].strip()
+        if not b64_payload:
+            raise ValueError("Empty base64 image payload in data URL.")
+        if len(b64_payload) > MAX_ENCODED_IMAGE_B64_CHARS:
+            raise ValueError(
+                f"Base64 image payload ({len(b64_payload)} chars) exceeds "
+                f"{MAX_ENCODED_IMAGE_B64_CHARS} char limit."
+            )
         try:
             raw_bytes = base64.b64decode(b64_payload, validate=False)
         except Exception as exc:
@@ -71,9 +79,15 @@ def decode_safe_image_data_url(
             candidate = (approved_media_dir / media_name).resolve()
             root = approved_media_dir.resolve()
             if candidate.is_relative_to(root) and candidate.is_file():
-                data = candidate.read_bytes()
-                if 0 < len(data) <= MAX_DECODED_IMAGE_BYTES:
-                    return data
+                st_size = candidate.stat().st_size
+                if st_size > MAX_DECODED_IMAGE_BYTES:
+                    raise ValueError(
+                        f"Local media image ({st_size} bytes) exceeds {MAX_DECODED_IMAGE_BYTES} byte limit."
+                    )
+                if 0 < st_size <= MAX_DECODED_IMAGE_BYTES:
+                    data = candidate.read_bytes()
+                    if 0 < len(data) <= MAX_DECODED_IMAGE_BYTES:
+                        return data
 
     raise ValueError(
         "External HTTP(S) image URLs are disabled on the local P2P gateway for security; "
