@@ -5,15 +5,17 @@ without requiring internet access to the central Cloudflare Signaling Server.
 """
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import socket
 import struct
 import time
+from types import MappingProxyType
 from typing import Any
 
 logger = logging.getLogger("shardai.p2p.mdns")
@@ -51,6 +53,44 @@ def _parse_strict_beacon_int(value: Any) -> int | None:
     return None
 
 
+def normalize_canonical_ip(value: Any) -> str | None:
+    """Normalize an IPv4/IPv6 literal canonically, stripping any `%zone` suffix."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("[") or cleaned.endswith("]"):
+        if not (cleaned.startswith("[") and cleaned.endswith("]")):
+            return None
+        inner = cleaned[1:-1].strip()
+        if not inner:
+            return None
+        ip_base, sep, zone = inner.partition("%")
+        if sep and not zone:
+            return None
+        try:
+            addr = ipaddress.ip_address(ip_base)
+        except ValueError:
+            return None
+        if addr.version != 6:
+            return None
+    else:
+        ip_base, sep, zone = cleaned.partition("%")
+        if sep and not zone:
+            return None
+        try:
+            addr = ipaddress.ip_address(ip_base)
+        except ValueError:
+            return None
+        if sep and addr.version != 6:
+            return None
+
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
+
+
 def compute_lan_beacon_auth_token(
     room_key_hash: str,
     *,
@@ -60,10 +100,14 @@ def compute_lan_beacon_auth_token(
     p2p_port: int,
     shard_layer_start: int,
     shard_layer_end: int,
+    ip_address: str,
 ) -> str:
     """Compute an HMAC-SHA256 authentication tag for a private-room LAN beacon."""
     if not isinstance(room_key_hash, str) or not room_key_hash.strip():
         raise ValueError("room_key_hash must be a non-empty string")
+    canonical_ip = normalize_canonical_ip(ip_address)
+    if canonical_ip is None:
+        raise ValueError("ip_address must be a valid IPv4 or IPv6 address")
     normalized_key = room_key_hash.strip().encode("utf-8")
     canonical_payload = json.dumps(
         [
@@ -74,6 +118,7 @@ def compute_lan_beacon_auth_token(
             int(p2p_port),
             int(shard_layer_start),
             int(shard_layer_end),
+            canonical_ip,
         ],
         separators=(",", ":"),
         ensure_ascii=False,
@@ -93,12 +138,14 @@ def verify_lan_beacon_auth_token(beacon: dict[str, Any], room_key_hash: str) -> 
     room_id = beacon.get("room_id")
     node_id = beacon.get("node_id")
     model = beacon.get("model")
+    canonical_ip = normalize_canonical_ip(beacon.get("ip_address"))
     if (
         not isinstance(room_id, str)
         or not room_id.strip()
         or not isinstance(node_id, str)
         or not node_id.strip()
         or not isinstance(model, str)
+        or canonical_ip is None
     ):
         return False
     p2p_port = _parse_strict_beacon_int(beacon.get("p2p_port"))
@@ -114,8 +161,81 @@ def verify_lan_beacon_auth_token(beacon: dict[str, Any], room_key_hash: str) -> 
         p2p_port=p2p_port,
         shard_layer_start=shard_layer_start,
         shard_layer_end=shard_layer_end,
+        ip_address=canonical_ip,
     )
     return hmac.compare_digest(token.strip(), expected)
+
+
+def build_lan_beacon_auth_tokens_by_ip(
+    room_key_hash: str,
+    *,
+    room_id: str,
+    node_id: str,
+    model: str,
+    p2p_port: int,
+    shard_layer_start: int,
+    shard_layer_end: int,
+    ip_addresses: Iterable[str] | None = None,
+) -> Mapping[str, str]:
+    """Build an immutable mapping of canonical local IP -> HMAC `room_auth_token`."""
+    candidates = (
+        list(ip_addresses)
+        if ip_addresses is not None
+        else ["127.0.0.1", *_list_local_ipv4_addresses()]
+    )
+    tokens: dict[str, str] = {}
+    for raw_ip in candidates:
+        canonical_ip = normalize_canonical_ip(raw_ip)
+        if canonical_ip is None or canonical_ip in tokens:
+            continue
+        tokens[canonical_ip] = compute_lan_beacon_auth_token(
+            room_key_hash,
+            room_id=room_id,
+            node_id=node_id,
+            model=model,
+            p2p_port=p2p_port,
+            shard_layer_start=shard_layer_start,
+            shard_layer_end=shard_layer_end,
+            ip_address=canonical_ip,
+        )
+    return MappingProxyType(tokens)
+
+
+def select_lan_beacon_auth_token_for_ip(
+    beacon: "LanRoomBeacon",
+    local_ip: str | None,
+) -> str | None:
+    """Return the IP-bound `room_auth_token` for `local_ip`, falling back to `beacon.room_auth_token`."""
+    if beacon.room_auth_tokens_by_ip and local_ip:
+        canonical_ip = normalize_canonical_ip(local_ip)
+        if canonical_ip is not None:
+            matched = beacon.room_auth_tokens_by_ip.get(canonical_ip)
+            if matched:
+                return matched
+        raw_matched = beacon.room_auth_tokens_by_ip.get(local_ip)
+        if raw_matched:
+            return raw_matched
+    return beacon.room_auth_token
+
+
+def _resolve_local_ipv4_for_peer(peer_ip: str, peer_port: int) -> str | None:
+    """Resolve the local IPv4 interface address that routes to `peer_ip`."""
+    canonical_peer = normalize_canonical_ip(peer_ip)
+    if canonical_peer is None:
+        return None
+    if canonical_peer.startswith("127.") or canonical_peer == "::1":
+        return "127.0.0.1"
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect((canonical_peer, max(1, int(peer_port))))
+        local_ip = normalize_canonical_ip(str(probe.getsockname()[0]))
+        if local_ip is not None and local_ip != "0.0.0.0":
+            return local_ip
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +256,7 @@ class LanRoomBeacon:
     modality: str | None = None
     announced_to_cloud: bool = False
     room_auth_token: str | None = None
+    room_auth_tokens_by_ip: Mapping[str, str] | None = None
 
 
 class _MdnsResponderProtocol(asyncio.DatagramProtocol):
@@ -168,8 +289,10 @@ class _MdnsResponderProtocol(asyncio.DatagramProtocol):
         normalized_modality = normalize_beacon_modality(self.beacon.modality)
         if normalized_modality is not None:
             payload["modality"] = normalized_modality
-        if self.beacon.room_auth_token:
-            payload["room_auth_token"] = self.beacon.room_auth_token
+        local_ip = _resolve_local_ipv4_for_peer(addr[0], addr[1])
+        auth_token = select_lan_beacon_auth_token_for_ip(self.beacon, local_ip)
+        if auth_token:
+            payload["room_auth_token"] = auth_token
         reply_payload = json.dumps(payload).encode("utf-8")
         try:
             self.transport.sendto(reply_payload, addr)
@@ -293,8 +416,11 @@ class LanMdnsService:
                 "announced_to_cloud": self._active_beacon.announced_to_cloud,
                 "ip_address": "127.0.0.1",
             }
-            if self._active_beacon.room_auth_token:
-                local_beacon_entry["room_auth_token"] = self._active_beacon.room_auth_token
+            self_auth_token = select_lan_beacon_auth_token_for_ip(
+                self._active_beacon, "127.0.0.1"
+            )
+            if self_auth_token:
+                local_beacon_entry["room_auth_token"] = self_auth_token
             discovered[f"{self._active_beacon.room_id}:{self._active_beacon.node_id}"] = (
                 local_beacon_entry
             )
@@ -346,7 +472,7 @@ class LanMdnsService:
                     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                         continue
                     if isinstance(data, dict) and data.get("type") == "SHARDAI_MDNS_ROOM_V1":
-                        data.setdefault("ip_address", addr[0])
+                        data["ip_address"] = addr[0]
                         if "modality" in data:
                             data["modality"] = normalize_beacon_modality(data.get("modality"))
                         found.append(data)
