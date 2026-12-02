@@ -428,8 +428,9 @@ async def test_start_node_lan_custom_local_vision_surfaces_modality_in_available
     monkeypatch.setenv("SHARDAI_LAN_DISCOVERY_WAIT_SECONDS", "0.0")
 
     models_dir = tmp_path / "models"
-    model_file = _write_synthetic_gguf(models_dir / "custom-vl-7b.gguf")
-    _write_synthetic_gguf(models_dir / "mmproj-custom-vl-f16.gguf")
+    local_vl_dir = models_dir / "custom-vl-7b"
+    model_file = _write_synthetic_gguf(local_vl_dir / "custom-vl-7b.gguf")
+    _write_synthetic_gguf(local_vl_dir / "mmproj-custom-vl-f16.gguf")
 
     downloader = ModelDownloader(
         cache_dir=tmp_path / "cache",

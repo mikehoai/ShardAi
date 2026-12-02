@@ -1756,7 +1756,9 @@ async def test_multipart_split_gguf_download_online_and_offline(
     ]
     assert artifacts.model_path == resolved_parts[0]
     assert all(is_valid_gguf_file(p) for p in resolved_parts)
-    assert artifacts.mmproj_path == (online_dl.models_dir / "mmproj-F16.gguf").resolve()
+    assert artifacts.mmproj_path == online_dl.resolve_mmproj_in_models_dir(
+        "unsloth/TestSplit-GGUF", "mmproj-F16.gguf"
+    )
     assert [fn for _repo, fn in hf_calls] == [*expected_parts, "mmproj-F16.gguf"]
     assert online_events[-1].status == "completed"
     assert online_events[-1].local_path == str(resolved_parts[0])

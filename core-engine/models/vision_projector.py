@@ -128,6 +128,85 @@ def extract_image_urls_and_template_messages(
     return rendered_messages, image_urls
 
 
+def _as_positive_int(value: Any) -> int | None:
+    """Return `int(value)` when `value` is a non-boolean positive integer, else None."""
+    if not isinstance(value, bool) and isinstance(value, (int, np.integer)) and int(value) > 0:
+        return int(value)
+    return None
+
+
+def _verify_mmproj_output_dim(
+    mmproj_path: Path,
+    vocab_llama: Any,
+    expected_hidden_dim: int,
+) -> None:
+    """Verify `vocab_llama` and `mmproj_path` projection dimensions match `expected_hidden_dim`."""
+    expected_dim = int(expected_hidden_dim)
+    if expected_dim <= 0:
+        raise ValueError(f"Expected hidden_dim must be > 0, got {expected_hidden_dim}.")
+
+    n_embd_fn = getattr(vocab_llama, "n_embd", None)
+    if callable(n_embd_fn):
+        n_embd_val = _as_positive_int(n_embd_fn())
+        if n_embd_val is not None and n_embd_val != expected_dim:
+            raise ValueError(
+                f"Model vocab_llama.n_embd()={n_embd_val} does not match "
+                f"expected hidden_dim={expected_dim}."
+            )
+
+    if not mmproj_path.is_file() or mmproj_path.stat().st_size < 24:
+        return
+
+    try:
+        from models.gguf_shard_loader import read_gguf_header_and_tensors
+
+        gguf_index = read_gguf_header_and_tensors(mmproj_path)
+    except Exception as exc:
+        logger.debug(
+            "Skipping GGUF header metadata verification for '%s': %s",
+            mmproj_path.name,
+            exc,
+        )
+        return
+
+    checked_keys: list[str] = []
+    if "clip.vision.projection_dim" in gguf_index.metadata:
+        checked_keys.append("clip.vision.projection_dim")
+    for key in gguf_index.metadata:
+        if key.endswith(".projection_dim") and key not in checked_keys:
+            checked_keys.append(key)
+
+    for key in checked_keys:
+        proj_dim = _as_positive_int(gguf_index.metadata.get(key))
+        if proj_dim is not None and proj_dim != expected_dim:
+            raise ValueError(
+                f"Vision mmproj '{mmproj_path.name}' metadata '{key}'={proj_dim} "
+                f"does not match expected hidden_dim={expected_dim}."
+            )
+
+    for tensor_name, tensor_info in gguf_index.tensors.items():
+        lowered_name = tensor_name.lower()
+        is_final_proj_weight = (
+            lowered_name == "mm.model.projection.weight"
+            or lowered_name.endswith(".mm_projector.weight")
+        )
+        is_final_proj_bias = (
+            lowered_name == "mm.model.projection.bias"
+            or lowered_name.endswith(".mm_projector.bias")
+        )
+        dims = tensor_info.dims_gguf
+        if is_final_proj_bias and len(dims) == 1 and int(dims[0]) != expected_dim:
+            raise ValueError(
+                f"Vision mmproj '{mmproj_path.name}' tensor '{tensor_name}' dim={int(dims[0])} "
+                f"does not match expected hidden_dim={expected_dim}."
+            )
+        if is_final_proj_weight and len(dims) == 2 and expected_dim not in (int(dims[0]), int(dims[1])):
+            raise ValueError(
+                f"Vision mmproj '{mmproj_path.name}' tensor '{tensor_name}' shape={dims} "
+                f"does not match expected hidden_dim={expected_dim}."
+            )
+
+
 class MtmdShardedVisionProjector:
     """Head-Node GGUF Vision/Video projector backed by `llama_cpp.mtmd_cpp` (`vocab_only=True`)."""
 
@@ -141,12 +220,19 @@ class MtmdShardedVisionProjector:
     ) -> None:
         from llama_cpp import Llama, mtmd_cpp  # type: ignore[import-not-found]
 
+        resolved_hidden_dim = int(hidden_dim)
+        if resolved_hidden_dim <= 0:
+            raise ValueError(
+                f"MtmdShardedVisionProjector requires hidden_dim > 0, got {hidden_dim}."
+            )
+
         resolved_model = Path(model_path)
         resolved_mmproj = Path(mmproj_path)
         if not resolved_mmproj.is_file():
             raise FileNotFoundError(f"Vision mmproj file not found: {resolved_mmproj}")
 
-        self.hidden_dim: int = int(hidden_dim)
+        self.hidden_dim: int = resolved_hidden_dim
+        self._mmproj_path: Path = resolved_mmproj
         self._mtmd_cpp: Any = mtmd_cpp
         self._lock: threading.Lock = threading.Lock()
         self._vocab_llama: Any | None = None
@@ -158,7 +244,9 @@ class MtmdShardedVisionProjector:
             use_mmap=True,
             verbose=False,
         )
+        mtmd_ctx: Any | None = None
         try:
+            _verify_mmproj_output_dim(resolved_mmproj, vocab_llama, self.hidden_dim)
             ctx_params = mtmd_cpp.mtmd_context_params_default()
             ctx_params.use_gpu = bool(use_gpu)
             ctx_params.print_timings = False
@@ -174,16 +262,23 @@ class MtmdShardedVisionProjector:
                     f"libmtmd failed to initialize vision context from '{resolved_mmproj.name}'."
                 )
             if not mtmd_cpp.mtmd_support_vision(mtmd_ctx):
-                mtmd_cpp.mtmd_free(mtmd_ctx)
                 raise RuntimeError(
                     f"Projector '{resolved_mmproj.name}' does not expose vision support."
                 )
             self._vocab_llama = vocab_llama
             self._mtmd_ctx = mtmd_ctx
         except BaseException:
+            if mtmd_ctx:
+                try:
+                    mtmd_cpp.mtmd_free(mtmd_ctx)
+                except Exception:
+                    pass
             close_fn = getattr(vocab_llama, "close", None)
             if callable(close_fn):
-                close_fn()
+                try:
+                    close_fn()
+                except Exception:
+                    pass
             raise
 
     @property
@@ -304,6 +399,7 @@ class MtmdShardedVisionProjector:
 
                     n_chunks = int(mtmd_cpp.mtmd_input_chunks_size(chunks))
                     embd_segments: list[torch.Tensor] = []
+                    output_dim_verified = False
 
                     for idx in range(n_chunks):
                         chunk = mtmd_cpp.mtmd_input_chunks_get(chunks, idx)
@@ -335,6 +431,13 @@ class MtmdShardedVisionProjector:
                             embd_ptr = mtmd_cpp.mtmd_get_output_embd(self._mtmd_ctx)
                             if not embd_ptr:
                                 raise RuntimeError("mtmd_get_output_embd returned NULL pointer.")
+                            if not output_dim_verified:
+                                _verify_mmproj_output_dim(
+                                    self._mmproj_path,
+                                    self._vocab_llama,
+                                    self.hidden_dim,
+                                )
+                                output_dim_verified = True
                             float_ptr = ctypes.cast(embd_ptr, ctypes.POINTER(ctypes.c_float))
                             np_view = np.ctypeslib.as_array(
                                 float_ptr,
