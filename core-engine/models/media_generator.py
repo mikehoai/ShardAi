@@ -51,6 +51,8 @@ VIDEO_GGUF_ARCHITECTURES: frozenset[str] = frozenset(
         "cogvideox",
         "ltxv",
         "ltx",
+        "ltx2",
+        "ltx-2",
         "hunyuan-video",
         "hunyuan_video",
         "mochi",
@@ -61,6 +63,8 @@ VIDEO_GGUF_ARCHITECTURES: frozenset[str] = frozenset(
 IMAGE_GGUF_ARCHITECTURES: frozenset[str] = frozenset(
     {
         "flux",
+        "flux2",
+        "flux-2",
         "sd3",
         "sdxl",
         "sd1",
@@ -81,10 +85,13 @@ _VIDEO_NAME_HINTS: tuple[str, ...] = (
     "wan2",
     "wan-2",
     "wan_2",
+    "ti2v",
     "cogvideo",
     "ltx-video",
     "ltx_video",
     "ltxv",
+    "ltx-2",
+    "ltx2",
     "hunyuanvideo",
     "hunyuan-video",
     "mochi-1",
@@ -101,6 +108,14 @@ _IMAGE_NAME_HINTS: tuple[str, ...] = (
     "flux.1",
     "flux1",
     "flux-1",
+    "flux.2",
+    "flux2",
+    "flux-2",
+    "flux-3",
+    "qwen-image",
+    "qwen_image",
+    "z-image",
+    "z_image",
     "stable-diffusion",
     "sd3.5",
     "sd3_",
@@ -115,6 +130,12 @@ _IMAGE_NAME_HINTS: tuple[str, ...] = (
     "kandinsky",
     "lumina-image",
 )
+
+_GATED_COMPANION_REPO_MIRRORS: dict[str, str] = {
+    "black-forest-labs/flux.1-schnell": "unsloth/FLUX.1-schnell",
+    "black-forest-labs/flux.1-dev": "unsloth/FLUX.1-dev",
+    "stabilityai/stable-diffusion-3.5-medium": "adamo1139/stable-diffusion-3.5-medium-ungated",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,29 +308,32 @@ def _resolve_companion_diffusers_repo(
     header_base_repo: str | None,
     has_input_image: bool,
 ) -> str:
-    """Resolve companion VAE/Text-Encoder/Scheduler Hugging Face repo for a single-file `.gguf` DiT."""
+    """Resolve an ungated companion VAE/Text-Encoder/Scheduler Hugging Face repo for a `.gguf` DiT."""
     env_repo = os.getenv("SHARDAI_DIFFUSION_BASE_REPO", "").strip()
     if env_repo:
         return env_repo
     if header_base_repo:
-        return header_base_repo
+        mapped = _GATED_COMPANION_REPO_MIRRORS.get(header_base_repo.strip().lower())
+        return mapped if mapped is not None else header_base_repo
 
     combined = f"{model_id} {model_path.name}".lower()
+    if family in ("flux2", "flux-2") or "flux.2" in combined or "flux-2" in combined or "flux2" in combined:
+        return "unsloth/FLUX.2-klein-4B"
     if family == "flux":
         if "dev" in combined:
-            return "black-forest-labs/FLUX.1-dev"
-        return "black-forest-labs/FLUX.1-schnell"
+            return "unsloth/FLUX.1-dev"
+        return "unsloth/FLUX.1-schnell"
+    if family in ("qwen_image",) or "qwen-image" in combined or "qwen_image" in combined:
+        return "Qwen/Qwen-Image"
     if family == "sd3":
-        if "large" in combined and "turbo" in combined:
-            return "stabilityai/stable-diffusion-3.5-large-turbo"
-        if "large" in combined:
-            return "stabilityai/stable-diffusion-3.5-large"
-        return "stabilityai/stable-diffusion-3.5-medium"
+        return "adamo1139/stable-diffusion-3.5-medium-ungated"
     if family in ("sdxl",):
         return "stabilityai/stable-diffusion-xl-base-1.0"
     if family in ("sd1", "sd", "stable-diffusion"):
         return "runwayml/stable-diffusion-v1-5"
     if family == "wan":
+        if "wan2.2" in combined or "ti2v-5b" in combined:
+            return "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
         if has_input_image or "i2v" in combined:
             return "Wan-AI/Wan2.1-I2V-14B-480P-Diffusers"
         if "14b" in combined:
@@ -321,6 +345,8 @@ def _resolve_companion_diffusers_repo(
         if "5b" in combined:
             return "THUDM/CogVideoX-5b"
         return "THUDM/CogVideoX-2b"
+    if family in ("ltx2", "ltx-2") or "ltx-2" in combined or "ltx2" in combined:
+        return "Lightricks/LTX-2"
     if family in ("ltx", "ltxv"):
         return "Lightricks/LTX-Video"
     if family in ("hunyuan-video", "hunyuan_video"):
@@ -328,7 +354,7 @@ def _resolve_companion_diffusers_repo(
 
     # Generic fallback: strip `-gguf` / `_gguf` suffix if user provided a community GGUF mirror
     cleaned_id = re.sub(r"[-_]?gguf$", "", model_id.strip(), flags=re.IGNORECASE)
-    return cleaned_id
+    return _GATED_COMPANION_REPO_MIRRORS.get(cleaned_id.lower(), cleaned_id)
 
 
 def _select_diffusion_device_and_dtype() -> tuple[str, torch.dtype]:
@@ -548,14 +574,22 @@ class UniversalMediaGenerator:
         _kind, hdr_family, hdr_repo = _infer_gguf_media_family_from_header(gguf_path)
         combined = f"{self.model_id} {gguf_path.name}".lower()
         family = hdr_family or (
-            "flux"
+            "flux2"
+            if ("flux.2" in combined or "flux-2" in combined or "flux2" in combined)
+            else "flux"
             if "flux" in combined
+            else "qwen_image"
+            if ("qwen-image" in combined or "qwen_image" in combined)
+            else "z_image"
+            if ("z-image" in combined or "z_image" in combined)
             else "sd3"
             if ("sd3" in combined or "sd-3" in combined)
             else "wan"
             if "wan" in combined
             else "cogvideox"
             if "cogvideo" in combined
+            else "ltx2"
+            if ("ltx-2" in combined or "ltx2" in combined)
             else "ltxv"
             if "ltx" in combined
             else "hunyuan-video"
@@ -573,7 +607,25 @@ class UniversalMediaGenerator:
         )
         quant_cfg = GGUFQuantizationConfig(compute_dtype=dtype)
 
-        if family == "flux":
+        if family in ("flux2", "flux-2"):
+            from diffusers import (  # type: ignore[import-not-found]
+                Flux2KleinPipeline,
+                Flux2Pipeline,
+                Flux2Transformer2DModel,
+            )
+
+            transformer = Flux2Transformer2DModel.from_single_file(
+                str(gguf_path),
+                quantization_config=quant_cfg,
+                torch_dtype=dtype,
+            )
+            pipe_cls = Flux2KleinPipeline if "klein" in combined else Flux2Pipeline
+            pipe = pipe_cls.from_pretrained(
+                companion_repo,
+                transformer=transformer,
+                torch_dtype=dtype,
+            )
+        elif family == "flux":
             transformer = FluxTransformer2DModel.from_single_file(
                 str(gguf_path),
                 quantization_config=quant_cfg,
@@ -581,6 +633,38 @@ class UniversalMediaGenerator:
             )
             pipe_cls = FluxImg2ImgPipeline if has_input_image else FluxPipeline
             pipe = pipe_cls.from_pretrained(
+                companion_repo,
+                transformer=transformer,
+                torch_dtype=dtype,
+            )
+        elif family == "qwen_image":
+            from diffusers import (  # type: ignore[import-not-found]
+                QwenImagePipeline,
+                QwenImageTransformer2DModel,
+            )
+
+            transformer = QwenImageTransformer2DModel.from_single_file(
+                str(gguf_path),
+                quantization_config=quant_cfg,
+                torch_dtype=dtype,
+            )
+            pipe = QwenImagePipeline.from_pretrained(
+                companion_repo,
+                transformer=transformer,
+                torch_dtype=dtype,
+            )
+        elif family == "z_image":
+            from diffusers import (  # type: ignore[import-not-found]
+                ZImagePipeline,
+                ZImageTransformer2DModel,
+            )
+
+            transformer = ZImageTransformer2DModel.from_single_file(
+                str(gguf_path),
+                quantization_config=quant_cfg,
+                torch_dtype=dtype,
+            )
+            pipe = ZImagePipeline.from_pretrained(
                 companion_repo,
                 transformer=transformer,
                 torch_dtype=dtype,
@@ -607,7 +691,12 @@ class UniversalMediaGenerator:
                 quantization_config=quant_cfg,
                 torch_dtype=dtype,
             )
-            pipe_cls = WanImageToVideoPipeline if has_input_image else WanPipeline
+            is_ti2v_unified = "wan2.2-ti2v" in companion_repo.lower() or "ti2v-5b" in combined
+            pipe_cls = (
+                WanPipeline
+                if (is_ti2v_unified or not has_input_image)
+                else WanImageToVideoPipeline
+            )
             pipe = pipe_cls.from_pretrained(
                 companion_repo,
                 transformer=transformer,
@@ -622,6 +711,24 @@ class UniversalMediaGenerator:
             pipe_cls = (
                 CogVideoXImageToVideoPipeline if has_input_image else CogVideoXPipeline
             )
+            pipe = pipe_cls.from_pretrained(
+                companion_repo,
+                transformer=transformer,
+                torch_dtype=dtype,
+            )
+        elif family in ("ltx2", "ltx-2"):
+            from diffusers import (  # type: ignore[import-not-found]
+                LTX2ImageToVideoPipeline,
+                LTX2Pipeline,
+                LTX2VideoTransformer3DModel,
+            )
+
+            transformer = LTX2VideoTransformer3DModel.from_single_file(
+                str(gguf_path),
+                quantization_config=quant_cfg,
+                torch_dtype=dtype,
+            )
+            pipe_cls = LTX2ImageToVideoPipeline if has_input_image else LTX2Pipeline
             pipe = pipe_cls.from_pretrained(
                 companion_repo,
                 transformer=transformer,

@@ -83,34 +83,34 @@ class GgufModelSpec:
 SUPPORTED_MODELS: dict[str, GgufModelSpec] = {
     "Qwen/Qwen2.5-0.5B-Instruct": GgufModelSpec(
         model_id="Qwen/Qwen2.5-0.5B-Instruct",
-        hf_repo_id="Qwen/Qwen2.5-0.5B-Instruct",
-        gguf_filename="qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        hf_repo_id="unsloth/Qwen2.5-Coder-0.5B-Instruct-GGUF",
+        gguf_filename="Qwen2.5-Coder-0.5B-Instruct-Q4_K_M.gguf",
         total_layers=24,
-        estimated_total_size_gb=1.0,
+        estimated_total_size_gb=0.4,
         base_overhead_gb=0.35,
     ),
     "HuggingFaceTB/SmolLM2-360M-Instruct": GgufModelSpec(
         model_id="HuggingFaceTB/SmolLM2-360M-Instruct",
-        hf_repo_id="HuggingFaceTB/SmolLM2-360M-Instruct",
-        gguf_filename="smollm2-360m-instruct-q4_k_m.gguf",
+        hf_repo_id="unsloth/SmolLM2-360M-Instruct-GGUF",
+        gguf_filename="SmolLM2-360M-Instruct-Q4_K_M.gguf",
         total_layers=32,
-        estimated_total_size_gb=0.75,
+        estimated_total_size_gb=0.3,
         base_overhead_gb=0.30,
     ),
     "meta-llama/Llama-3.1-8B-Instruct": GgufModelSpec(
         model_id="meta-llama/Llama-3.1-8B-Instruct",
-        hf_repo_id="bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
-        gguf_filename="Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+        hf_repo_id="unsloth/Llama-3.1-8B-Instruct-GGUF",
+        gguf_filename="Llama-3.1-8B-Instruct-Q4_K_M.gguf",
         total_layers=32,
-        estimated_total_size_gb=5.0,
+        estimated_total_size_gb=4.6,
         base_overhead_gb=0.6,
     ),
     "Qwen/Qwen2.5-7B-Instruct": GgufModelSpec(
         model_id="Qwen/Qwen2.5-7B-Instruct",
-        hf_repo_id="Qwen/Qwen2.5-7B-Instruct-GGUF",
-        gguf_filename="qwen2.5-7b-instruct-q4_k_m.gguf",
+        hf_repo_id="unsloth/Qwen2.5-Coder-7B-Instruct-GGUF",
+        gguf_filename="Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
         total_layers=28,
-        estimated_total_size_gb=4.7,
+        estimated_total_size_gb=4.4,
         base_overhead_gb=0.6,
     ),
 }
@@ -519,26 +519,255 @@ def sanitize_catalog_entry(entry: Any) -> dict[str, Any] | None:
     }
 
 
+def _upgrade_legacy_catalog_dict(entry: dict[str, Any]) -> dict[str, Any] | None:
+    """Upgrade unmodified pre-Unsloth or stale-size catalog entries; return None for retired 404 repos."""
+    raw_id = str(entry.get("id") or "").strip()
+    raw_repo = str(entry.get("repo_id") or "").strip()
+    raw_name = str(entry.get("name") or "").strip()
+    raw_cat = entry.get("category")
+    norm_cat = raw_cat.strip().lower() if isinstance(raw_cat, str) and raw_cat.strip() else None
+
+    if raw_repo == "bartowski/MiniMax-Text-01-GGUF" or raw_id == "minimax-01":
+        if raw_repo in ("", "bartowski/MiniMax-Text-01-GGUF"):
+            return None
+
+    # Preserve custom admin/test overrides (e.g. enabled=False, custom names, or custom categories)
+    if entry.get("enabled", True) is not True or "override" in raw_name.lower():
+        return entry
+
+    legacy_pair = (raw_id, raw_repo)
+    if legacy_pair in _LEGACY_PAIR_UPGRADES:
+        expected_cats, replacement_id = _LEGACY_PAIR_UPGRADES[legacy_pair]
+        if norm_cat in expected_cats:
+            replacement = _DEFAULT_CATALOG_BY_ID.get(replacement_id)
+            if replacement is not None:
+                return dict(replacement)
+
+    # Refresh legacy inflated sizes/filenames on unmodified existing Unsloth entries
+    default_item = _DEFAULT_CATALOG_BY_ID.get(raw_id)
+    if (
+        default_item is not None
+        and raw_repo == default_item["repo_id"]
+        and raw_name == default_item["name"]
+        and norm_cat in (None, str(default_item.get("category") or "").lower())
+    ):
+        raw_ram = entry.get("estimated_ram_gb")
+        if raw_ram in _LEGACY_INFLATED_UNSLOTH_RAMS.get(raw_id, ()):
+            return dict(default_item)
+
+    return entry
+
+
 def sanitize_catalog_entries(entries: Any) -> list[dict[str, Any]]:
-    """Filter and normalize a raw catalog sequence into valid enabled model entries."""
+    """Filter, upgrade legacy entries, deduplicate by `id`, and normalize a raw catalog sequence."""
     if not isinstance(entries, list):
         return []
     sanitized: list[dict[str, Any]] = []
-    for entry in entries:
-        cleaned = sanitize_catalog_entry(entry)
-        if cleaned is not None:
+    seen_ids: set[str] = set()
+    for raw_entry in entries:
+        if not isinstance(raw_entry, dict):
+            continue
+        upgraded = _upgrade_legacy_catalog_dict(raw_entry)
+        if upgraded is None:
+            continue
+        cleaned = sanitize_catalog_entry(upgraded)
+        if cleaned is not None and cleaned["id"] not in seen_ids:
+            seen_ids.add(cleaned["id"])
             sanitized.append(cleaned)
     return sanitized
 
+
 DEFAULT_CATALOG_MODELS: list[dict[str, Any]] = [
     {
-        "id": "deepseek-v4.1-flash",
-        "name": "DeepSeek V4.1 Flash",
-        "repo_id": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
-        "filename": "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00001-of-00009.gguf",
+        "id": "deepseek-r1-distill-llama-8b",
+        "name": "DeepSeek-R1 Distill Llama 8B",
+        "repo_id": "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
+        "filename": "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
+        "estimated_ram_gb": 4.6,
+        "enabled": True,
+        "task": "text",
+        "category": "llm",
+    },
+    {
+        "id": "deepseek-r1-14b",
+        "name": "DeepSeek-R1 Distill Qwen 14B",
+        "repo_id": "unsloth/DeepSeek-R1-Distill-Qwen-14B-GGUF",
+        "filename": "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf",
+        "estimated_ram_gb": 8.4,
+        "enabled": True,
+        "task": "text",
+        "category": "llm",
+    },
+    {
+        "id": "llama-3.1-8b",
+        "name": "Llama 3.1 8B Instruct",
+        "repo_id": "unsloth/Llama-3.1-8B-Instruct-GGUF",
+        "filename": "Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+        "estimated_ram_gb": 4.6,
+        "enabled": True,
+        "task": "text",
+        "category": "llm",
+    },
+    {
+        "id": "nemotron-nano-8b",
+        "name": "NVIDIA Nemotron Nano 8B",
+        "repo_id": "unsloth/Llama-3.1-Nemotron-Nano-8B-v1-GGUF",
+        "filename": "Llama-3.1-Nemotron-Nano-8B-v1-Q4_K_M.gguf",
+        "estimated_ram_gb": 4.6,
+        "enabled": True,
+        "task": "text",
+        "category": "llm",
+    },
+    {
+        "id": "qwen-3.5-9b",
+        "name": "Qwen 3.5 9B (Multimodal)",
+        "repo_id": "unsloth/Qwen3.5-9B-GGUF",
+        "filename": "Qwen3.5-9B-Q4_K_M.gguf",
         "mmproj_filename": "mmproj-F16.gguf",
         "modality": "vision",
-        "estimated_ram_gb": 470.0,
+        "estimated_ram_gb": 5.3,
+        "enabled": True,
+        "task": "multimodal",
+        "category": "llm",
+    },
+    {
+        "id": "qwen-2.5-coder-0.5b",
+        "name": "Qwen 2.5 Coder 0.5B",
+        "repo_id": "unsloth/Qwen2.5-Coder-0.5B-Instruct-GGUF",
+        "filename": "Qwen2.5-Coder-0.5B-Instruct-Q4_K_M.gguf",
+        "estimated_ram_gb": 0.4,
+        "enabled": True,
+        "task": "text",
+        "category": "coding",
+    },
+    {
+        "id": "qwen-2.5-coder-7b",
+        "name": "Qwen 2.5 Coder 7B",
+        "repo_id": "unsloth/Qwen2.5-Coder-7B-Instruct-GGUF",
+        "filename": "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
+        "estimated_ram_gb": 4.4,
+        "enabled": True,
+        "task": "text",
+        "category": "coding",
+    },
+    {
+        "id": "qwen-2.5-coder-32b",
+        "name": "Qwen 2.5 Coder 32B",
+        "repo_id": "unsloth/Qwen2.5-Coder-32B-Instruct-GGUF",
+        "filename": "Qwen2.5-Coder-32B-Instruct-Q4_K_M.gguf",
+        "estimated_ram_gb": 18.5,
+        "enabled": True,
+        "task": "text",
+        "category": "coding",
+    },
+    {
+        "id": "glm-4.6v-flash",
+        "name": "GLM-4.6V Flash 9B (Multimodal)",
+        "repo_id": "unsloth/GLM-4.6V-Flash-GGUF",
+        "filename": "GLM-4.6V-Flash-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
+        "modality": "vision",
+        "estimated_ram_gb": 5.7,
+        "enabled": True,
+        "task": "multimodal",
+        "category": "llm",
+    },
+    {
+        "id": "gemma-3-4b-vision",
+        "name": "Gemma 3 4B Instruct (Multimodal)",
+        "repo_id": "unsloth/gemma-3-4b-it-GGUF",
+        "filename": "gemma-3-4b-it-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
+        "modality": "vision",
+        "estimated_ram_gb": 2.3,
+        "enabled": True,
+        "task": "multimodal",
+        "category": "vision",
+    },
+    {
+        "id": "qwen2.5-vl-7b",
+        "name": "Qwen2.5-VL 7B Instruct (Vision/Video)",
+        "repo_id": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
+        "filename": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
+        "modality": "vision",
+        "estimated_ram_gb": 4.4,
+        "enabled": True,
+        "task": "multimodal",
+        "category": "vision",
+    },
+    {
+        "id": "qwen3-vl-8b",
+        "name": "Qwen3-VL 8B Instruct (Vision/Video)",
+        "repo_id": "unsloth/Qwen3-VL-8B-Instruct-GGUF",
+        "filename": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
+        "modality": "vision",
+        "estimated_ram_gb": 4.7,
+        "enabled": True,
+        "task": "multimodal",
+        "category": "vision",
+    },
+    {
+        "id": "gemma-3-12b-vision",
+        "name": "Gemma 3 12B Instruct (Multimodal)",
+        "repo_id": "unsloth/gemma-3-12b-it-GGUF",
+        "filename": "gemma-3-12b-it-Q4_K_M.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
+        "modality": "vision",
+        "estimated_ram_gb": 6.8,
+        "enabled": True,
+        "task": "multimodal",
+        "category": "vision",
+    },
+    {
+        "id": "flux-2-klein-4b",
+        "name": "FLUX.2 Klein 4B (Fast Image)",
+        "repo_id": "unsloth/FLUX.2-klein-4B-GGUF",
+        "filename": "flux-2-klein-4b-Q4_K_M.gguf",
+        "estimated_ram_gb": 2.4,
+        "enabled": True,
+        "task": "image",
+        "category": "image-generation",
+    },
+    {
+        "id": "flux-1-schnell",
+        "name": "FLUX.1 Schnell",
+        "repo_id": "unsloth/FLUX.1-schnell-GGUF",
+        "filename": "flux1-schnell-Q4_K_M.gguf",
+        "estimated_ram_gb": 6.9,
+        "enabled": True,
+        "task": "image",
+        "category": "image-generation",
+    },
+    {
+        "id": "wan-2.2-ti2v-5b",
+        "name": "Wan 2.2 TI2V 5B (Text/Image to Video)",
+        "repo_id": "unsloth/Wan2.2-TI2V-5B-GGUF",
+        "filename": "Wan2.2-TI2V-5B-Q4_K_M.gguf",
+        "estimated_ram_gb": 3.2,
+        "enabled": True,
+        "task": "video",
+        "category": "video-generation",
+    },
+    {
+        "id": "ltx-2.3-22b",
+        "name": "LTX-2.3 Distilled (Video Generation)",
+        "repo_id": "unsloth/LTX-2.3-GGUF",
+        "filename": "distilled-1.1/ltx-2.3-22b-distilled-1.1-Q4_K_M.gguf",
+        "estimated_ram_gb": 13.2,
+        "enabled": True,
+        "task": "video",
+        "category": "video-generation",
+    },
+    {
+        "id": "muse-glimmer-30b",
+        "name": "Muse Glimmer-30B",
+        "repo_id": "unsloth/Muse-Glimmer-30B-GGUF",
+        "filename": "Muse-Glimmer-30B-UD-Q4_K_XL.gguf",
+        "mmproj_filename": "mmproj-Muse-Glimmer-30B-Q8_0.gguf",
+        "modality": "vision",
+        "estimated_ram_gb": 14.8,
         "enabled": True,
         "task": "multimodal",
         "category": "llm",
@@ -547,10 +776,53 @@ DEFAULT_CATALOG_MODELS: list[dict[str, Any]] = [
         "id": "qwen-3.8-27b",
         "name": "Qwen3.8-27B",
         "repo_id": "unsloth/Qwen3.8-27B-GGUF",
-        "filename": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+        "filename": "Qwen3.8-27B-UD-Q4_K_M.gguf",
         "mmproj_filename": "mmproj-F16.gguf",
         "modality": "vision",
-        "estimated_ram_gb": 18.0,
+        "estimated_ram_gb": 15.4,
+        "enabled": True,
+        "task": "multimodal",
+        "category": "llm",
+    },
+    {
+        "id": "minimax-h3",
+        "name": "MiniMax H3 (Omni-Modal Image & Video)",
+        "repo_id": "unsloth/MiniMax-H3-GGUF",
+        "filename": "qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
+        "modality": "vision",
+        "estimated_ram_gb": 17.0,
+        "enabled": True,
+        "task": "multimodal",
+        "category": "vision",
+    },
+    {
+        "id": "nemotron-3.5-lightning-30b-a3b",
+        "name": "Nemotron 3.5 Lightning-30B-A3B",
+        "repo_id": "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
+        "filename": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q4_K_M.gguf",
+        "estimated_ram_gb": 23.5,
+        "enabled": True,
+        "task": "text",
+        "category": "llm",
+    },
+    {
+        "id": "deepseek-v4-flash-0731",
+        "name": "DeepSeek V4-Flash-0731",
+        "repo_id": "unsloth/DeepSeek-V4-Flash-0731-GGUF",
+        "filename": "UD-IQ4_XS/DeepSeek-V4-Flash-0731-UD-IQ4_XS-00001-of-00004.gguf",
+        "estimated_ram_gb": 127.3,
+        "enabled": True,
+        "task": "text",
+        "category": "llm",
+    },
+    {
+        "id": "deepseek-v4.1-flash",
+        "name": "DeepSeek V4.1 Flash",
+        "repo_id": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+        "filename": "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00001-of-00009.gguf",
+        "mmproj_filename": "mmproj-F16.gguf",
+        "modality": "vision",
+        "estimated_ram_gb": 466.3,
         "enabled": True,
         "task": "multimodal",
         "category": "llm",
@@ -560,17 +832,7 @@ DEFAULT_CATALOG_MODELS: list[dict[str, Any]] = [
         "name": "DeepSeek V4-Pro-0813",
         "repo_id": "unsloth/DeepSeek-V4-Pro-0813-GGUF",
         "filename": "UD-Q4_K_XL/DeepSeek-V4-Pro-0813-UD-Q4_K_XL-00001-of-00020.gguf",
-        "estimated_ram_gb": 795.0,
-        "enabled": True,
-        "task": "text",
-        "category": "llm",
-    },
-    {
-        "id": "nemotron-3.5-lightning-30b-a3b",
-        "name": "Nemotron 3.5 Lightning-30B-A3B",
-        "repo_id": "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
-        "filename": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q4_K_M.gguf",
-        "estimated_ram_gb": 24.5,
+        "estimated_ram_gb": 791.3,
         "enabled": True,
         "task": "text",
         "category": "llm",
@@ -580,90 +842,94 @@ DEFAULT_CATALOG_MODELS: list[dict[str, Any]] = [
         "name": "Qwen3.8-2.4T-A95B",
         "repo_id": "unsloth/Qwen3.8-2.4T-A95B-GGUF",
         "filename": "UD-IQ4_XS/Qwen3.8-2.4T-A95B-UD-IQ4_XS-00001-of-00029.gguf",
-        "estimated_ram_gb": 1225.0,
+        "estimated_ram_gb": 1220.8,
         "enabled": True,
         "task": "text",
         "category": "llm",
-    },
-    {
-        "id": "muse-glimmer-30b",
-        "name": "Muse Glimmer-30B",
-        "repo_id": "unsloth/Muse-Glimmer-30B-GGUF",
-        "filename": "Muse-Glimmer-30B-UD-Q4_K_XL.gguf",
-        "mmproj_filename": "mmproj-Muse-Glimmer-30B-Q8_0.gguf",
-        "modality": "vision",
-        "estimated_ram_gb": 17.0,
-        "enabled": True,
-        "task": "multimodal",
-        "category": "llm",
-    },
-    {
-        "id": "deepseek-v4-flash-0731",
-        "name": "DeepSeek V4-Flash-0731",
-        "repo_id": "unsloth/DeepSeek-V4-Flash-0731-GGUF",
-        "filename": "UD-Q4_K_XL/DeepSeek-V4-Flash-0731-UD-Q4_K_XL-00001-of-00005.gguf",
-        "estimated_ram_gb": 146.0,
-        "enabled": True,
-        "task": "text",
-        "category": "llm",
-    },
-    {
-        "id": "minimax-h3",
-        "name": "MiniMax H3 (Omni-Modal Image & Video)",
-        "repo_id": "unsloth/MiniMax-H3-GGUF",
-        "filename": "qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
-        "modality": "vision",
-        "estimated_ram_gb": 18.0,
-        "enabled": True,
-        "task": "multimodal",
-        "category": "vision",
-    },
-    {
-        "id": "deepseek-r1-distill-llama-8b",
-        "name": "DeepSeek-R1 Distill Llama 8B",
-        "repo_id": "bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF",
-        "filename": "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
-        "estimated_ram_gb": 5.2,
-        "enabled": True,
-        "task": "text",
-    },
-    {
-        "id": "qwen-2.5-coder-7b",
-        "name": "Qwen 2.5 Coder 7B",
-        "repo_id": "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
-        "filename": "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
-        "estimated_ram_gb": 4.9,
-        "enabled": True,
-        "task": "text",
-    },
-    {
-        "id": "qwen-2.5-coder-32b",
-        "name": "Qwen 2.5 Coder 32B",
-        "repo_id": "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF",
-        "filename": "qwen2.5-coder-32b-instruct-q4_k_m.gguf",
-        "estimated_ram_gb": 20.0,
-        "enabled": True,
-        "task": "text",
-    },
-    {
-        "id": "llama-3.1-8b",
-        "name": "Llama 3.1 8B",
-        "repo_id": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
-        "filename": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
-        "estimated_ram_gb": 5.1,
-        "enabled": True,
-        "task": "text",
-    },
-    {
-        "id": "gemma-2-9b",
-        "name": "Gemma 2 9B",
-        "repo_id": "bartowski/gemma-2-9b-it-GGUF",
-        "filename": "gemma-2-9b-it-Q4_K_M.gguf",
-        "estimated_ram_gb": 5.8,
-        "enabled": True,
-        "task": "text",
     },
 ]
+
+_DEFAULT_CATALOG_BY_ID: dict[str, dict[str, Any]] = {
+    str(item["id"]): item for item in DEFAULT_CATALOG_MODELS
+}
+
+_LEGACY_PAIR_UPGRADES: dict[tuple[str, str], tuple[tuple[str | None, ...], str]] = {
+    ("deepseek-r1-distill-llama-8b", "bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF"): (
+        (None, "llm"),
+        "deepseek-r1-distill-llama-8b",
+    ),
+    ("deepseek-r1-14b", "bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF"): (
+        (None, "llm"),
+        "deepseek-r1-14b",
+    ),
+    ("qwen-2.5-coder-0.5b", "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF"): (
+        (None, "coding"),
+        "qwen-2.5-coder-0.5b",
+    ),
+    ("qwen-2.5-coder-7b", "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF"): (
+        (None, "coding"),
+        "qwen-2.5-coder-7b",
+    ),
+    ("qwen-2.5-coder-32b", "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF"): (
+        (None, "coding"),
+        "qwen-2.5-coder-32b",
+    ),
+    ("llama-3.1-8b", "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"): (
+        (None, "llm"),
+        "llama-3.1-8b",
+    ),
+    ("gemma-2-9b", "bartowski/gemma-2-9b-it-GGUF"): (
+        (None, "llm"),
+        "gemma-3-4b-vision",
+    ),
+    ("glm-4-9b", "bartowski/glm-4-9b-chat-GGUF"): (
+        (None, "llm"),
+        "glm-4.6v-flash",
+    ),
+    ("nemotron-8b", "bartowski/Mistral-NeMo-Minitron-8B-Instruct-GGUF"): (
+        (None, "llm"),
+        "nemotron-nano-8b",
+    ),
+    ("flux-1-schnell", "city96/FLUX.1-schnell-gguf"): (
+        (None, "image-generation"),
+        "flux-1-schnell",
+    ),
+    ("sd-3.5-medium", "city96/SD3.5M-gguf"): (
+        (None, "image-generation"),
+        "flux-2-klein-4b",
+    ),
+    ("wan-2.1-t2v-1.4b", "city96/Wan2.1-T2V-1.4B-gguf"): (
+        (None, "video-generation"),
+        "wan-2.2-ti2v-5b",
+    ),
+    ("cogvideox-2b", "city96/CogVideoX-2b-gguf"): (
+        (None, "video-generation"),
+        "ltx-2.3-22b",
+    ),
+    ("qwen2.5-vl-7b", "bartowski/Qwen2.5-VL-7B-Instruct-GGUF"): (
+        (None, "vision"),
+        "qwen2.5-vl-7b",
+    ),
+    ("gemma-3-12b-vision", "bartowski/google_gemma-3-12b-it-GGUF"): (
+        (None, "vision"),
+        "gemma-3-12b-vision",
+    ),
+    ("minicpm-v-2.6", "openbmb/MiniCPM-V-2_6-gguf"): (
+        (None, "vision"),
+        "qwen3-vl-8b",
+    ),
+}
+
+_LEGACY_INFLATED_UNSLOTH_RAMS: dict[str, tuple[float, ...]] = {
+    "deepseek-v4.1-flash": (470.0,),
+    "qwen-3.8-27b": (18.0,),
+    "deepseek-v4-pro-0813": (795.0,),
+    "nemotron-3.5-lightning-30b-a3b": (24.5,),
+    "qwen-3.8-2.4t-a95b": (1225.0,),
+    "muse-glimmer-30b": (17.0,),
+    "deepseek-v4-flash-0731": (146.0,),
+    "minimax-h3": (18.0,),
+}
 
 
 def get_shardai_home() -> Path:
@@ -905,9 +1171,9 @@ def select_best_gguf_filename(repo_files: list[str]) -> str | None:
         pool = primary_parts
 
     quant_ranks: tuple[str, ...] = (
-        "ud-q4_k_xl",
         "ud-q4_k_m",
         "q4_k_m",
+        "ud-q4_k_xl",
         "ud-iq4_xs",
         "q4_k_s",
         "q4_k",

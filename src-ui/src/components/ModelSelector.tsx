@@ -266,13 +266,18 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                   : "No catalog models loaded yet — click Refresh"}
               </option>
             ) : (
-              catalogModels.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name}
-                  {isVisionModel(item) ? " — 👁️ Vision / Video" : ""} (~
-                  {item.estimated_ram_gb} GB)
-                </option>
-              ))
+              catalogModels.map((item) => {
+                const displayGb = Number.isFinite(item.estimated_ram_gb)
+                  ? Number(item.estimated_ram_gb.toFixed(1))
+                  : item.estimated_ram_gb;
+                return (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                    {isVisionModel(item) ? " — 👁️ Vision / Video" : ""} (~
+                    {displayGb} GB)
+                  </option>
+                );
+              })
             )}
           </select>
           <button
@@ -301,7 +306,7 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
             value={modelInput}
             disabled={disabled}
             onChange={(e) => onModelInputChange(e.target.value)}
-            placeholder="HuggingFace Repo (e.g. bartowski/Meta-Llama-3.1-8B-Instruct-GGUF) or Direct .gguf URL"
+            placeholder="HuggingFace Repo (e.g. unsloth/Llama-3.1-8B-Instruct-GGUF) or Direct .gguf URL"
           />
           {inferCustomSourceType(modelInput) === "huggingface" && (
             <input
