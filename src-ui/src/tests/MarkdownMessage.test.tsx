@@ -1,10 +1,13 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildOpenAIMessagePayload } from "../components/ChatWindow";
 import {
+  classifySafeMediaEmbedUrl,
+  isSafeLoopbackMediaUrl,
   MarkdownMessage,
   parseBlocks,
   parseHeadingLine,
+  triggerMediaDownload,
 } from "../components/MarkdownMessage";
 
 describe("MarkdownMessage linear O(N) ATX heading parser (Issue #84)", () => {
@@ -221,5 +224,94 @@ describe("MarkdownMessage linear O(N) ATX heading parser (Issue #84)", () => {
       { type: "image_url", image_url: { url: "data:image/jpeg;base64,FRAME2", detail: "auto" } },
       { type: "image_url", image_url: { url: "data:image/jpeg;base64,FRAME3", detail: "auto" } },
     ]);
+  });
+});
+
+describe("MarkdownMessage loopback media allowlist & safe download (Issue #116)", () => {
+  it("accepts only credential-free loopback /v1/media/ URLs in isSafeLoopbackMediaUrl", () => {
+    expect(isSafeLoopbackMediaUrl("http://127.0.0.1:8000/v1/media/gen_abc123.png")).toBe(true);
+    expect(isSafeLoopbackMediaUrl("http://localhost:8000/v1/media/gen_abc123.mp4")).toBe(true);
+    expect(isSafeLoopbackMediaUrl("http://[::1]:8000/v1/media/gen_abc123.webm")).toBe(true);
+    expect(isSafeLoopbackMediaUrl("https://127.0.0.1:8443/v1/media/frame-1.JPG")).toBe(true);
+
+    // Reject external/LAN hosts, credentials, traversal, non-media paths, and bad schemes
+    expect(isSafeLoopbackMediaUrl("https://evil.example/track.png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("https://evil.example/v1/media/gen_abc123.png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("http://192.168.1.10/x.png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("http://192.168.1.10:8000/v1/media/gen_abc123.png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("http://user:pass@127.0.0.1:8000/v1/media/gen_abc123.png")).toBe(
+      false
+    );
+    expect(isSafeLoopbackMediaUrl("http://user@localhost:8000/v1/media/gen_abc123.png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("http://127.0.0.1:8000/other/gen_abc123.png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("http://127.0.0.1:8000/v1/media/sub/gen_abc123.png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("http://127.0.0.1:8000/v1/media/../secret.png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("http://127.0.0.1:8000/v1/media/gen..png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("http://127.0.0.1:8000/v1/media/payload.svg")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("ftp://127.0.0.1:8000/v1/media/gen_abc123.png")).toBe(false);
+    expect(isSafeLoopbackMediaUrl("file:///v1/media/gen_abc123.png")).toBe(false);
+  });
+
+  it("mounts loopback /v1/media/ images and videos while keeping external/LAN embeds as plain text", () => {
+    expect(
+      classifySafeMediaEmbedUrl("http://127.0.0.1:8000/v1/media/gen_01.png", "Generated Image")
+    ).toBe("image");
+    expect(
+      classifySafeMediaEmbedUrl("http://localhost:8000/v1/media/gen_02.mp4", "Generated Video")
+    ).toBe("video");
+    expect(
+      classifySafeMediaEmbedUrl("http://[::1]:8000/v1/media/gen_03.webm", "Clip")
+    ).toBe("video");
+    expect(classifySafeMediaEmbedUrl("https://evil.example/track.png", "Tracking Pixel")).toBeNull();
+    expect(classifySafeMediaEmbedUrl("http://192.168.1.10/x.png", "LAN Probe")).toBeNull();
+    expect(
+      classifySafeMediaEmbedUrl("https://evil.example/video.mp4", "Generated Video")
+    ).toBeNull();
+
+    const md = [
+      "![Loopback Img](http://127.0.0.1:8000/v1/media/gen_img_01.png)",
+      "![Loopback Vid](http://localhost:8000/v1/media/gen_vid_01.mp4)",
+      "![External Tracker](https://evil.example/track.png)",
+      "![LAN Probe](http://192.168.1.10/x.png)",
+    ].join("\n\n");
+
+    const { container } = render(<MarkdownMessage content={md} />);
+    const imgs = container.querySelectorAll("img");
+    const vids = container.querySelectorAll("video");
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute("src")).toBe("http://127.0.0.1:8000/v1/media/gen_img_01.png");
+    expect(vids).toHaveLength(1);
+    expect(vids[0].getAttribute("src")).toBe("http://localhost:8000/v1/media/gen_vid_01.mp4");
+    expect(screen.getAllByTestId("chat-media-download-btn")).toHaveLength(2);
+
+    // External and LAN markdown images remain inert plain text
+    expect(container.textContent).toContain("![External Tracker](https://evil.example/track.png)");
+    expect(container.textContent).toContain("![LAN Probe](http://192.168.1.10/x.png)");
+  });
+
+  it("hardens triggerMediaDownload to reject untrusted URLs and avoid target='_blank'", () => {
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const createSpy = vi.spyOn(document, "createElement");
+
+    try {
+      triggerMediaDownload("https://evil.example/track.png", "evil.png");
+      triggerMediaDownload("http://192.168.1.10/v1/media/gen.png", "lan.png");
+      triggerMediaDownload("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=", "bad.svg");
+      triggerMediaDownload("javascript:alert(1)", "xss.png");
+      expect(clickSpy).not.toHaveBeenCalled();
+
+      triggerMediaDownload("http://127.0.0.1:8000/v1/media/gen_safe_01.png", "shardai-image.png");
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      const createdAnchor = createSpy.mock.results
+        .map((r) => r.value)
+        .find((el): el is HTMLAnchorElement => el instanceof HTMLAnchorElement);
+      expect(createdAnchor).toBeDefined();
+      expect(createdAnchor?.href).toBe("http://127.0.0.1:8000/v1/media/gen_safe_01.png");
+      expect(createdAnchor?.download).toBe("shardai-image.png");
+      expect(createdAnchor?.target).toBe("");
+    } finally {
+      clickSpy.mockRestore();
+      createSpy.mockRestore();
+    }
   });
 });

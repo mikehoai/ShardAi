@@ -137,3 +137,44 @@ def test_pyproject_and_github_repository_metadata_declare_canonical_homepage() -
 
     for term in FORBIDDEN_CLOUD_TERMS:
         assert term not in github_raw.lower()
+
+
+def test_tauri_csp_permits_loopback_media_server_without_wildcard_sources() -> None:
+    """src-tauri/tauri.conf.json CSP must allow loopback media origins in img/media/connect-src."""
+    tauri_conf_path: Path = REPO_ROOT / "src-tauri" / "tauri.conf.json"
+    tauri_data: dict[str, object] = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
+
+    app_section: object = tauri_data.get("app")
+    assert isinstance(app_section, dict)
+    security_section: object = app_section.get("security")
+    assert isinstance(security_section, dict)
+    csp_raw: object = security_section.get("csp")
+    assert isinstance(csp_raw, str) and csp_raw.strip()
+
+    directives: dict[str, list[str]] = {}
+    for part in csp_raw.split(";"):
+        tokens = part.strip().split()
+        if tokens:
+            directives[tokens[0]] = tokens[1:]
+
+    assert directives.get("default-src") == ["'self'"]
+    assert directives.get("script-src") == ["'self'"]
+
+    loopback_origins = (
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://[::1]:8000",
+    )
+    for directive_name in ("img-src", "media-src", "connect-src"):
+        sources = directives.get(directive_name, [])
+        assert "'self'" in sources
+        assert "*" not in sources
+        assert "http:" not in sources
+        assert "https:" not in sources
+        for origin in loopback_origins:
+            assert origin in sources, f"{origin} missing from Tauri CSP {directive_name}"
+
+    for directive_name in ("img-src", "media-src"):
+        sources = directives.get(directive_name, [])
+        assert "data:" in sources
+        assert "blob:" in sources
