@@ -18,10 +18,11 @@ import re
 import socket
 from typing import TYPE_CHECKING, Any
 
+import p2p.mdns_discovery as _mdns_discovery
 from p2p.mdns_discovery import (
     LanRoomBeacon,
-    _list_local_ipv4_addresses,
     normalize_beacon_modality,
+    select_lan_beacon_auth_token_for_ip,
 )
 
 if TYPE_CHECKING:
@@ -57,7 +58,11 @@ def _sanitize_instance_name(node_id: str) -> str:
     return cleaned[:63]
 
 
-def _beacon_to_txt(beacon: LanRoomBeacon) -> dict[str, str]:
+def _beacon_to_txt(
+    beacon: LanRoomBeacon,
+    *,
+    advertise_ip: str | None = None,
+) -> dict[str, str]:
     txt = {
         "v": "1",
         "node_id": beacon.node_id,
@@ -75,8 +80,13 @@ def _beacon_to_txt(beacon: LanRoomBeacon) -> dict[str, str]:
     normalized_modality = normalize_beacon_modality(beacon.modality)
     if normalized_modality is not None:
         txt["modality"] = normalized_modality
-    if beacon.room_auth_token:
-        txt["room_auth_token"] = beacon.room_auth_token
+    auth_token = (
+        select_lan_beacon_auth_token_for_ip(beacon, advertise_ip)
+        if advertise_ip is not None
+        else beacon.room_auth_token
+    )
+    if auth_token:
+        txt["room_auth_token"] = auth_token
     return txt
 
 
@@ -210,14 +220,18 @@ class ZeroconfLanDiscovery:
             return False
         assert self._azc is not None
 
-        ips = _list_local_ipv4_addresses() or ["127.0.0.1"]
+        ips = _mdns_discovery._list_local_ipv4_addresses() or ["127.0.0.1"]
+        primary_ip = ips[0]
+        # Private-room TXT `room_auth_token` binds to `primary_ip`, so advertise only
+        # that single A record to guarantee `_resolve_service` reads `addresses[0] == primary_ip`.
+        advertised_ips = [primary_ip] if beacon.is_private else ips
         instance = _sanitize_instance_name(beacon.node_id)
         info = _AsyncServiceInfo(
             SHARDAI_SERVICE_TYPE,
             f"{instance}.{SHARDAI_SERVICE_TYPE}",
-            addresses=[socket.inet_aton(ip) for ip in ips],
+            addresses=[socket.inet_aton(ip) for ip in advertised_ips],
             port=beacon.p2p_port,
-            properties=_beacon_to_txt(beacon),
+            properties=_beacon_to_txt(beacon, advertise_ip=primary_ip),
             server=f"{instance}.local.",
         )
         try:
@@ -226,7 +240,7 @@ class ZeroconfLanDiscovery:
             logger.info(
                 "Zeroconf broadcasting %s on %s:%d (room=%s, layers %d..%d)",
                 instance,
-                ",".join(ips),
+                ",".join(advertised_ips),
                 beacon.p2p_port,
                 beacon.room_id,
                 beacon.shard_layer_start,

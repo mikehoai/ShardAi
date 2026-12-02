@@ -71,10 +71,13 @@ from models.media_generator import (
 from models.shard_runner import ShardModelRunner, messages_contain_image
 from models.vision_projector import extract_image_urls_and_template_messages
 from p2p.discovery import ZEROCONF_AVAILABLE, is_zeroconf_enabled, zeroconf_discovery
+import p2p.mdns_discovery as _mdns_discovery
 from p2p.mdns_discovery import (
     LanRoomBeacon,
+    build_lan_beacon_auth_tokens_by_ip,
     compute_lan_beacon_auth_token,
     lan_mdns_service,
+    normalize_canonical_ip,
     verify_lan_beacon_auth_token,
 )
 from p2p.quic_transport import (
@@ -558,6 +561,47 @@ def _normalize_model_key(model_id: str | None) -> str:
     if not isinstance(model_id, str):
         return ""
     return normalize_hf_repo_id(model_id).strip().casefold()
+
+
+def _build_private_lan_auth(
+    *,
+    room_key_hash: str | None,
+    room_id: str,
+    node_id: str,
+    model: str,
+    p2p_port: int,
+    shard_layer_start: int,
+    shard_layer_end: int,
+) -> tuple[str | None, Mapping[str, str] | None]:
+    """Compute `(primary_room_auth_token, tokens_by_ip)` for a private-room LAN beacon."""
+    if not room_key_hash or not room_key_hash.strip():
+        return None, None
+    local_ips = _mdns_discovery._list_local_ipv4_addresses()
+    primary_ip = (local_ips or ["127.0.0.1"])[0]
+    tokens_by_ip = build_lan_beacon_auth_tokens_by_ip(
+        room_key_hash,
+        room_id=room_id,
+        node_id=node_id,
+        model=model,
+        p2p_port=p2p_port,
+        shard_layer_start=shard_layer_start,
+        shard_layer_end=shard_layer_end,
+        ip_addresses=["127.0.0.1", *local_ips],
+    )
+    canonical_primary = normalize_canonical_ip(primary_ip) or primary_ip
+    primary_token = tokens_by_ip.get(canonical_primary)
+    if not primary_token:
+        primary_token = compute_lan_beacon_auth_token(
+            room_key_hash,
+            room_id=room_id,
+            node_id=node_id,
+            model=model,
+            p2p_port=p2p_port,
+            shard_layer_start=shard_layer_start,
+            shard_layer_end=shard_layer_end,
+            ip_address=primary_ip,
+        )
+    return primary_token, tokens_by_ip
 
 
 def _lan_peers_for_room(
@@ -3462,13 +3506,13 @@ class LocalNodeRuntime:
                     ):
                         active_beacon = lan_mdns_service._active_beacon
                         refreshed_auth_token = active_beacon.room_auth_token
-                        if (
-                            self.is_private
-                            and self.room_key_hash
-                            and not refreshed_auth_token
-                        ):
-                            refreshed_auth_token = compute_lan_beacon_auth_token(
-                                self.room_key_hash,
+                        refreshed_auth_tokens_by_ip = active_beacon.room_auth_tokens_by_ip
+                        if self.is_private and self.room_key_hash:
+                            (
+                                refreshed_auth_token,
+                                refreshed_auth_tokens_by_ip,
+                            ) = _build_private_lan_auth(
+                                room_key_hash=self.room_key_hash,
                                 room_id=active_beacon.room_id,
                                 node_id=active_beacon.node_id,
                                 model=active_beacon.model,
@@ -3480,6 +3524,7 @@ class LocalNodeRuntime:
                             active_beacon,
                             announced_to_cloud=True,
                             room_auth_token=refreshed_auth_token,
+                            room_auth_tokens_by_ip=refreshed_auth_tokens_by_ip,
                         )
                         await lan_mdns_service.start_advertising(updated_beacon)
                         if zeroconf_discovery.is_advertising:
@@ -5127,9 +5172,11 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
 
         # 7. Advertise on LAN (UDP beacon always; zeroconf DNS-SD broadcast in OFFLINE_MODE or
         #    explicit LAN mode) & merge LAN-discovered peers (preserving primary/backup roles).
-        room_auth_token: str | None = (
-            compute_lan_beacon_auth_token(
-                room_key_hash,
+        room_auth_token: str | None = None
+        room_auth_tokens_by_ip: Mapping[str, str] | None = None
+        if is_private_room and room_key_hash:
+            room_auth_token, room_auth_tokens_by_ip = _build_private_lan_auth(
+                room_key_hash=room_key_hash,
                 room_id=request.room_id,
                 node_id=request.node_id,
                 model=request.model_id,
@@ -5137,9 +5184,6 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 shard_layer_start=final_start,
                 shard_layer_end=final_end,
             )
-            if is_private_room and room_key_hash
-            else None
-        )
         lan_beacon = LanRoomBeacon(
             node_id=request.node_id,
             room_id=request.room_id,
@@ -5155,6 +5199,7 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
             modality=node_modality,
             announced_to_cloud=(network_status == NetworkStatus.ONLINE),
             room_auth_token=room_auth_token,
+            room_auth_tokens_by_ip=room_auth_tokens_by_ip,
         )
         await lan_mdns_service.start_advertising(lan_beacon)
         if network_status != NetworkStatus.ONLINE or request.network_mode == NetworkMode.LAN:
