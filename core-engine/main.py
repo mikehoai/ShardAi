@@ -6121,9 +6121,88 @@ def _parse_dimensions_spec(size_str: str, default_w: int, default_h: int) -> tup
     return w - (w % 8), h - (h % 8)
 
 
+def _build_range_not_satisfiable_response(file_size: int) -> Response:
+    """Build RFC 9110 `416 Range Not Satisfiable` response for `/v1/media/{filename}`."""
+    return Response(
+        status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Range": f"bytes */{file_size}",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+def _parse_http_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None:
+    """Parse an RFC 9110 `bytes=...` Range header into inclusive `(start, end)`, or None for 416."""
+    if file_size <= 0:
+        return None
+    spec = range_header.strip()[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return None
+    start_str, _, end_str = spec.partition("-")
+    if not start_str and not end_str:
+        return None
+    if not start_str:
+        if not (end_str.isascii() and end_str.isdigit()):
+            return None
+        suffix_len = int(end_str)
+        if suffix_len <= 0:
+            return None
+        return max(0, file_size - suffix_len), file_size - 1
+    if not (start_str.isascii() and start_str.isdigit()):
+        return None
+    if end_str and not (end_str.isascii() and end_str.isdigit()):
+        return None
+    start = int(start_str)
+    raw_end = int(end_str) if end_str else (file_size - 1)
+    if start >= file_size or start > raw_end:
+        return None
+    return start, min(raw_end, file_size - 1)
+
+
+async def _iter_media_byte_range(
+    media_path: Path,
+    start: int,
+    end: int,
+    chunk_size: int = 262_144,
+) -> AsyncIterator[bytes]:
+    """Stream inclusive `[start, end]` bytes in bounded chunks without blocking the event loop."""
+    remaining = end - start + 1
+    if remaining <= 0:
+        return
+
+    def _open_and_seek() -> Any:
+        fh = media_path.open("rb")
+        try:
+            fh.seek(start)
+            return fh
+        except Exception:
+            fh.close()
+            raise
+
+    fh = await asyncio.to_thread(_open_and_seek)
+    try:
+        while remaining > 0:
+            to_read = min(chunk_size, remaining)
+            chunk = await asyncio.to_thread(fh.read, to_read)
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        try:
+            await asyncio.to_thread(fh.close)
+        except BaseException:
+            fh.close()
+
+
 @app.get("/v1/media/{filename}", response_model=None)
 async def get_generated_media(filename: str, request: Request) -> Response:
     """Serve generated PNG/MP4 media artifacts from `~/.shardai/media` with HTTP Range support."""
+    if runtime.state != NodeState.RUNNING:
+        return _build_swarm_not_ready_response()
+
     media_path = resolve_safe_media_file(filename)
     if media_path is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media artifact not found.")
@@ -6142,36 +6221,27 @@ async def get_generated_media(filename: str, request: Request) -> Response:
     file_size = media_path.stat().st_size
 
     range_header = request.headers.get("range")
-    if range_header and range_header.strip().lower().startswith("bytes=") and file_size > 0:
-        spec = range_header.strip()[6:].split(",", 1)[0].strip()
-        start_str, _, end_str = spec.partition("-")
-        try:
-            start = int(start_str) if start_str else 0
-            end = int(end_str) if end_str else (file_size - 1)
-        except ValueError:
-            start, end = 0, file_size - 1
-        start = max(0, min(start, file_size - 1))
-        end = max(start, min(end, file_size - 1))
-        chunk_len = end - start + 1
-        with media_path.open("rb") as fh:
-            fh.seek(start)
-            data = fh.read(chunk_len)
-        return Response(
-            content=data,
+    if range_header and range_header.strip().lower().startswith("bytes="):
+        parsed = _parse_http_byte_range(range_header, file_size)
+        if parsed is None:
+            return _build_range_not_satisfiable_response(file_size)
+        start, end = parsed
+        return StreamingResponse(
+            _iter_media_byte_range(media_path, start, end),
             status_code=status.HTTP_206_PARTIAL_CONTENT,
             media_type=media_type,
             headers={
                 "Accept-Ranges": "bytes",
                 "Content-Range": f"bytes {start}-{end}/{file_size}",
-                "Content-Length": str(len(data)),
-                "Cache-Control": "public, max-age=3600",
+                "Content-Length": str(end - start + 1),
+                "Cache-Control": "private, no-store",
             },
         )
 
     return FileResponse(
         path=str(media_path),
         media_type=media_type,
-        headers={"Accept-Ranges": "bytes", "Cache-Control": "public, max-age=3600"},
+        headers={"Accept-Ranges": "bytes", "Cache-Control": "private, no-store"},
     )
 
 

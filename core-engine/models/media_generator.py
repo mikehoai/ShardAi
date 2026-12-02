@@ -41,6 +41,7 @@ MediaKind = Literal["image", "video"]
 
 MAX_STORED_MEDIA_FILES: int = 100
 MAX_INLINE_P2P_MEDIA_BYTES: int = 24 * 1024 * 1024  # 24 MiB raw (~32 MiB base64, within 68 MB P2P wire cap)
+MAX_INPUT_IMAGE_PIXELS: int = 33_554_432  # 32 MP pixel ceiling to block decompression bombs
 MEDIA_ID_RE: re.Pattern[str] = re.compile(r"^[a-zA-Z0-9_-]{8,80}\.(?:png|jpg|jpeg|webp|gif|mp4|webm)$")
 
 VIDEO_GGUF_ARCHITECTURES: frozenset[str] = frozenset(
@@ -766,7 +767,20 @@ class UniversalMediaGenerator:
                 input_image_urls[0],
                 approved_media_dir=self.media_dir,
             )
-            init_pil_image = Image.open(io.BytesIO(raw_img_bytes)).convert("RGB")
+            decompression_bomb_err = getattr(Image, "DecompressionBombError", ValueError)
+            try:
+                with Image.open(io.BytesIO(raw_img_bytes)) as opened_img:
+                    w, h = opened_img.size
+                    if w <= 0 or h <= 0 or (w * h) > MAX_INPUT_IMAGE_PIXELS:
+                        raise ValueError(
+                            f"Input image dimensions ({w}x{h} = {w * h} pixels) exceed "
+                            f"{MAX_INPUT_IMAGE_PIXELS} pixel limit."
+                        )
+                    init_pil_image = opened_img.convert("RGB")
+            except decompression_bomb_err as exc:
+                raise ValueError(
+                    f"Input image exceeds maximum allowed pixel bounds ({MAX_INPUT_IMAGE_PIXELS} pixels): {exc}"
+                ) from exc
 
         with self._lock:
             pipe = self._ensure_pipeline_loaded(has_input_image=init_pil_image is not None)
