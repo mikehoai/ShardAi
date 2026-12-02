@@ -324,6 +324,7 @@ def _should_store_metadata_key(key: str) -> bool:
     suffixes = (
         ".block_count",
         ".embedding_length",
+        ".projection_dim",
         ".feed_forward_length",
         ".context_length",
         ".attention.head_count",

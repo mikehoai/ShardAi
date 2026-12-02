@@ -959,6 +959,57 @@ def select_best_mmproj_filename(repo_files: list[str]) -> str | None:
     return min(mmproj_files, key=_score)
 
 
+def _read_gguf_header_safe(gguf_path: Path) -> Any | None:
+    """Parse GGUF header metadata when readable, returning `None` on minimal stubs or errors."""
+    try:
+        from models.gguf_shard_loader import read_gguf_header_and_tensors
+
+        return read_gguf_header_and_tensors(gguf_path)
+    except Exception:
+        return None
+
+
+def _as_positive_gguf_int(val: Any) -> int | None:
+    """Return `int(val)` when `val` is a non-boolean positive integer, else None."""
+    if not isinstance(val, bool) and isinstance(val, int) and val > 0:
+        return int(val)
+    return None
+
+
+def _read_gguf_llm_embedding_length(gguf_path: Path) -> int | None:
+    """Read `<arch>.embedding_length` from a local LLM GGUF header when readable."""
+    index = _read_gguf_header_safe(gguf_path)
+    if index is None:
+        return None
+    arch = str(index.metadata.get("general.architecture") or "").strip().lower()
+    if arch:
+        direct = _as_positive_gguf_int(index.metadata.get(f"{arch}.embedding_length"))
+        if direct is not None:
+            return direct
+    for key, val in index.metadata.items():
+        if key.endswith(".embedding_length") and not key.startswith("clip."):
+            parsed = _as_positive_gguf_int(val)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _read_gguf_mmproj_projection_dim(mmproj_path: Path) -> int | None:
+    """Read `clip.vision.projection_dim` (or `*.projection_dim`) from an mmproj GGUF header."""
+    index = _read_gguf_header_safe(mmproj_path)
+    if index is None:
+        return None
+    direct = _as_positive_gguf_int(index.metadata.get("clip.vision.projection_dim"))
+    if direct is not None:
+        return direct
+    for key, val in index.metadata.items():
+        if key.endswith(".projection_dim"):
+            parsed = _as_positive_gguf_int(val)
+            if parsed is not None:
+                return parsed
+    return None
+
+
 def _is_vision_repo_hint(repo_id: str) -> bool:
     """Return True when a custom Hugging Face repo ID appears to host a vision/multimodal model."""
     lowered = repo_id.strip().lower()
@@ -1866,6 +1917,57 @@ class ModelDownloader:
             raise PermissionError("Rejected model destination outside ~/.shardai/models.")
         return fallback_target
 
+    def _resolve_mmproj_repo_dir(self, repo_id: str) -> Path:
+        """Resolve the per-repo subdirectory in `~/.shardai/models/` for cached mmproj files."""
+        effective_repo_id: str = repo_id.strip()
+        catalog_entry = self.lookup_catalog_entry(effective_repo_id)
+        if catalog_entry is not None:
+            entry_repo_id = catalog_entry.get("repo_id")
+            if isinstance(entry_repo_id, str) and entry_repo_id.strip():
+                effective_repo_id = entry_repo_id.strip()
+        normalized_repo_id = normalize_hf_repo_id(effective_repo_id)
+        safe_repo_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", normalized_repo_id).strip("._")
+        if not safe_repo_slug:
+            raise ValueError(f"Invalid repo_id for mmproj destination: '{repo_id}'")
+        repo_dir = (self.models_dir / safe_repo_slug).resolve()
+        if not repo_dir.is_relative_to(self.models_dir) or repo_dir == self.models_dir.resolve():
+            raise PermissionError("Rejected mmproj repo directory outside ~/.shardai/models.")
+        return repo_dir
+
+    def resolve_mmproj_in_models_dir(self, repo_id: str, mmproj_filename: str) -> Path:
+        """Resolve a repo-namespaced `.gguf` mmproj destination inside `~/.shardai/models/`."""
+        cleaned_filename = mmproj_filename.strip() if mmproj_filename else ""
+        if not cleaned_filename or "\x00" in cleaned_filename:
+            raise ValueError("mmproj_filename cannot be empty or contain NUL bytes.")
+
+        raw_segments = cleaned_filename.replace("\\", "/").split("/")
+        if cleaned_filename.startswith(("/", "\\")) or ".." in raw_segments:
+            raise PermissionError(
+                f"Rejected unsafe mmproj_filename outside repo directory: '{mmproj_filename}'"
+            )
+
+        raw_parts = [part for part in raw_segments if part not in ("", ".")]
+        safe_parts = [
+            cleaned
+            for cleaned in (
+                re.sub(r"[^A-Za-z0-9._-]+", "_", part).strip(".") for part in raw_parts
+            )
+            if cleaned
+        ]
+        if not safe_parts:
+            raise ValueError(f"Invalid mmproj_filename: '{mmproj_filename}'")
+
+        repo_mmproj_dir = self._resolve_mmproj_repo_dir(repo_id)
+        target_path = (repo_mmproj_dir / Path(*safe_parts)).resolve()
+        if (
+            not target_path.is_relative_to(repo_mmproj_dir)
+            or not target_path.is_relative_to(self.models_dir)
+        ):
+            raise PermissionError("Rejected mmproj destination outside ~/.shardai/models.")
+        if target_path.suffix.lower() != ".gguf":
+            raise ValueError(f"Expected a .gguf mmproj filename, got: '{mmproj_filename}'")
+        return target_path
+
     def _emit_helper(
         self,
         on_event: Callable[[DownloadProgressEvent], None] | None,
@@ -2696,13 +2798,14 @@ class ModelDownloader:
         if effective_mmproj is None:
             return None
 
-        target_path = self.resolve_gguf_in_models_dir(repo_id, effective_mmproj)
+        repo_mmproj_dir = self._resolve_mmproj_repo_dir(repo_id)
+        target_path = self.resolve_mmproj_in_models_dir(repo_id, effective_mmproj)
         if is_offline_mode():
             if is_valid_gguf_file(target_path, min_bytes=len(GGUF_MAGIC)):
                 return target_path
             target_path.parent.mkdir(parents=True, exist_ok=True)
             target_path.write_bytes(
-                b"GGUF\x03\x00\x00\x00" + effective_mmproj.encode("utf-8")
+                b"GGUF\x03\x00\x00\x00" + f"{repo_id}:{effective_mmproj}".encode("utf-8")
             )
             return target_path
 
@@ -2720,6 +2823,7 @@ class ModelDownloader:
             )
             target_path.unlink(missing_ok=True)
 
+        repo_mmproj_dir.mkdir(parents=True, exist_ok=True)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         loop = asyncio.get_running_loop()
 
@@ -2741,10 +2845,15 @@ class ModelDownloader:
             hf_hub_download,
             repo_id=repo_id,
             filename=effective_mmproj,
-            local_dir=str(self.models_dir),
+            local_dir=str(repo_mmproj_dir),
             tqdm_class=tqdm_bridge_cls,
         )
         final_mmproj_path = Path(downloaded_str).resolve()
+        if (
+            not final_mmproj_path.is_relative_to(repo_mmproj_dir)
+            or not final_mmproj_path.is_relative_to(self.models_dir)
+        ):
+            raise PermissionError("Rejected downloaded mmproj path outside repo directory.")
         if not has_gguf_magic(final_mmproj_path):
             if final_mmproj_path.is_file() and final_mmproj_path.is_relative_to(self.models_dir):
                 final_mmproj_path.unlink(missing_ok=True)
@@ -2752,6 +2861,10 @@ class ModelDownloader:
                 f"Downloaded mmproj file '{final_mmproj_path.name}' is not a valid GGUF binary "
                 "(missing 4-byte GGUF magic header)."
             )
+        if final_mmproj_path != target_path and final_mmproj_path.is_file():
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(final_mmproj_path, target_path)
+            final_mmproj_path = target_path
         return final_mmproj_path
 
     async def _ensure_hf_or_catalog_downloaded(
@@ -3230,12 +3343,27 @@ class ModelDownloader:
                     else (local_path.parent / raw_mmproj.name)
                 )
                 resolved_local_mmproj = self.resolve_safe_local_model_path(str(candidate_mmproj))
-            elif "mmproj" not in local_path.name.lower():
-                sibling_names = [
-                    p.name
-                    for p in sorted(local_path.parent.glob("*.gguf"))
-                    if p.resolve() != local_path and "mmproj" in p.name.lower()
-                ]
+            elif (
+                "mmproj" not in local_path.name.lower()
+                and local_path.parent.resolve() != self.models_dir.resolve()
+            ):
+                llm_embedding_length = _read_gguf_llm_embedding_length(local_path)
+                sibling_names: list[str] = []
+                for p in sorted(local_path.parent.glob("*.gguf")):
+                    if p.resolve() == local_path or "mmproj" not in p.name.lower():
+                        continue
+                    if llm_embedding_length is not None:
+                        mmproj_proj_dim = _read_gguf_mmproj_projection_dim(p)
+                        if mmproj_proj_dim is not None and mmproj_proj_dim != llm_embedding_length:
+                            logger.debug(
+                                "Skipping incompatible sibling mmproj '%s' "
+                                "(projection_dim=%d != embedding_length=%d).",
+                                p.name,
+                                mmproj_proj_dim,
+                                llm_embedding_length,
+                            )
+                            continue
+                    sibling_names.append(p.name)
                 best_sibling = select_best_mmproj_filename(sibling_names)
                 if best_sibling is not None:
                     try:
