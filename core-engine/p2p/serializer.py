@@ -38,6 +38,20 @@ MAX_UNCOMPRESSED_TENSOR_BYTES: int = 64 * 1024 * 1024
 MAX_INFERENCE_REQUEST_PAYLOAD_BYTES: int = 32 * 1024 * 1024
 MAX_INFERENCE_ERROR_BYTES: int = 16 * 1024
 MAX_PROXIED_TOKENS: int = 8192
+MAX_DECODED_TOKEN_TEXT_BYTES: int = 48 * 1024 * 1024
+MAX_P2P_MEDIA_STREAM_CHUNK_BYTES: int = 4 * 1024 * 1024
+_ALLOWED_MEDIA_PARAM_KEYS: frozenset[str] = frozenset(
+    {
+        "media_kind",
+        "n",
+        "width",
+        "height",
+        "negative_prompt",
+        "steps",
+        "guidance_scale",
+        "num_frames",
+    }
+)
 
 # Automatically compress hidden states >= 32 KB or whenever socket RTT indicates congestion
 DEFAULT_COMPRESSION_THRESHOLD_BYTES: int = 32 * 1024
@@ -179,6 +193,7 @@ class InferenceRequestFrame:
     temperature: float
     compress_activations: bool
     requester_peer_id: str | None = None
+    media_params: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -876,6 +891,103 @@ def deserialize_activation_tensor(frame_bytes: bytes) -> ActivationFrame:
     )
 
 
+def _validate_media_params(media_params: Any) -> dict[str, Any] | None:
+    """Validate optional `media_params` payload for proxied media generation."""
+    if media_params is None:
+        return None
+    if not isinstance(media_params, dict):
+        raise ValueError("Inference request 'media_params' must be None or a JSON object.")
+
+    unknown_keys = set(media_params.keys()) - _ALLOWED_MEDIA_PARAM_KEYS
+    if unknown_keys:
+        raise ValueError(
+            f"Unsupported fields in inference request 'media_params': {sorted(unknown_keys)}"
+        )
+
+    validated: dict[str, Any] = {}
+    if "media_kind" in media_params:
+        mk = media_params["media_kind"]
+        if not isinstance(mk, str) or mk not in {"image", "video"}:
+            raise ValueError(
+                "Inference request 'media_params.media_kind' must be 'image' or 'video'."
+            )
+        validated["media_kind"] = mk
+
+    if "n" in media_params:
+        n_val = media_params["n"]
+        if isinstance(n_val, bool) or not isinstance(n_val, int) or not (1 <= n_val <= 10):
+            raise ValueError(
+                "Inference request 'media_params.n' must be an int between 1 and 10."
+            )
+        validated["n"] = n_val
+
+    for dim_key in ("width", "height"):
+        if dim_key in media_params:
+            dim_val = media_params[dim_key]
+            if (
+                isinstance(dim_val, bool)
+                or not isinstance(dim_val, int)
+                or not (1 <= dim_val <= 4096)
+            ):
+                raise ValueError(
+                    f"Inference request 'media_params.{dim_key}' must be an int between 1 and 4096."
+                )
+            validated[dim_key] = dim_val
+
+    if "negative_prompt" in media_params:
+        np_val = media_params["negative_prompt"]
+        if np_val is not None:
+            if not isinstance(np_val, str) or len(np_val) > 8192:
+                raise ValueError(
+                    "Inference request 'media_params.negative_prompt' must be None or a string (<= 8192 chars)."
+                )
+        validated["negative_prompt"] = np_val
+
+    if "steps" in media_params:
+        steps_val = media_params["steps"]
+        if steps_val is not None:
+            if (
+                isinstance(steps_val, bool)
+                or not isinstance(steps_val, int)
+                or not (1 <= steps_val <= 200)
+            ):
+                raise ValueError(
+                    "Inference request 'media_params.steps' must be None or an int between 1 and 200."
+                )
+        validated["steps"] = steps_val
+
+    if "guidance_scale" in media_params:
+        gs_val = media_params["guidance_scale"]
+        if gs_val is not None:
+            if isinstance(gs_val, bool) or not isinstance(gs_val, (int, float)):
+                raise ValueError(
+                    "Inference request 'media_params.guidance_scale' must be None or a finite number."
+                )
+            gs_float = float(gs_val)
+            if not math.isfinite(gs_float) or not (0.0 <= gs_float <= 50.0):
+                raise ValueError(
+                    "Inference request 'media_params.guidance_scale' must be between 0.0 and 50.0."
+                )
+            validated["guidance_scale"] = gs_float
+        else:
+            validated["guidance_scale"] = None
+
+    if "num_frames" in media_params:
+        nf_val = media_params["num_frames"]
+        if nf_val is not None:
+            if (
+                isinstance(nf_val, bool)
+                or not isinstance(nf_val, int)
+                or not (1 <= nf_val <= 256)
+            ):
+                raise ValueError(
+                    "Inference request 'media_params.num_frames' must be None or an int between 1 and 256."
+                )
+        validated["num_frames"] = nf_val
+
+    return validated
+
+
 def serialize_decoded_token(
     request_id: str,
     step_index: int,
@@ -884,8 +996,17 @@ def serialize_decoded_token(
     is_eos: bool,
 ) -> bytes:
     """Pack a decoded token into a compact binary frame to send back to the Head Node."""
+    if not (0 <= step_index <= 0xFFFF):
+        raise ValueError(f"Decoded token step_index out of uint16 range: {step_index}")
+    if not (0 <= token_id <= 0xFFFFFFFF):
+        raise ValueError(f"Decoded token token_id out of uint32 range: {token_id}")
     req_uuid_bytes: bytes = uuid.UUID(request_id).bytes
     utf8_token: bytes = token_text.encode("utf-8")
+    if len(utf8_token) > MAX_DECODED_TOKEN_TEXT_BYTES:
+        raise ValueError(
+            f"Decoded token payload ({len(utf8_token)} bytes) exceeds "
+            f"{MAX_DECODED_TOKEN_TEXT_BYTES} byte limit."
+        )
     header: bytes = TOKEN_HEADER_STRUCT.pack(
         MAGIC_HEADER,
         int(PacketType.DECODED_TOKEN),
@@ -904,6 +1025,11 @@ def deserialize_decoded_token(frame_bytes: bytes) -> DecodedTokenFrame:
 
     header_slice = frame_bytes[: TOKEN_HEADER_STRUCT.size]
     utf8_slice = frame_bytes[TOKEN_HEADER_STRUCT.size :]
+    if len(utf8_slice) > MAX_DECODED_TOKEN_TEXT_BYTES:
+        raise ValueError(
+            f"Decoded token payload ({len(utf8_slice)} bytes) exceeds "
+            f"{MAX_DECODED_TOKEN_TEXT_BYTES} byte limit."
+        )
 
     magic, pkt_type, eos_flag, req_uuid_bytes, step_index, token_id = (
         TOKEN_HEADER_STRUCT.unpack(header_slice)
@@ -930,6 +1056,7 @@ def serialize_inference_request(
     temperature: float = DEFAULT_TEMPERATURE,
     compress_activations: bool = True,
     requester_peer_id: str | None = None,
+    media_params: dict[str, Any] | None = None,
 ) -> bytes:
     """Pack a proxied inference request into a bounded binary frame for a Head Node peer."""
     if not (1 <= requester_port <= 65535):
@@ -942,12 +1069,15 @@ def serialize_inference_request(
     req_uuid_bytes: bytes = uuid.UUID(request_id).bytes
     requester_ip_bytes, canonical_requester_ip, is_ipv6 = _parse_wire_ip(requester_ip)
     normalized_peer_id: str | None = _validate_peer_id(requester_peer_id)
+    validated_media_params: dict[str, Any] | None = _validate_media_params(media_params)
 
     body_dict: dict[str, Any] = {"prompt": prompt, "messages": messages}
     if is_ipv6:
         body_dict["requester_ip"] = canonical_requester_ip
     if normalized_peer_id is not None:
         body_dict["requester_peer_id"] = normalized_peer_id
+    if validated_media_params is not None:
+        body_dict["media_params"] = validated_media_params
 
     body_bytes: bytes = json.dumps(
         body_dict,
@@ -1059,6 +1189,10 @@ def deserialize_inference_request(frame_bytes: bytes) -> InferenceRequestFrame:
     else:
         resolved_requester_peer_id = None
 
+    validated_media_params: dict[str, Any] | None = _validate_media_params(
+        decoded_body.get("media_params")
+    )
+
     return InferenceRequestFrame(
         request_id=str(uuid.UUID(bytes=req_uuid_bytes)),
         requester_ip=resolved_requester_ip,
@@ -1069,6 +1203,7 @@ def deserialize_inference_request(frame_bytes: bytes) -> InferenceRequestFrame:
         temperature=validated_temperature,
         compress_activations=bool(flags & 0x01),
         requester_peer_id=resolved_requester_peer_id,
+        media_params=validated_media_params,
     )
 
 
