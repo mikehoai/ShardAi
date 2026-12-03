@@ -344,6 +344,20 @@ export async function streamChatCompletion(
   let buffer = "";
   let fullContent = "";
   let receivedDone = false;
+  let sawFinishReason = false;
+
+  const cancelReaderSafely = async (): Promise<void> => {
+    try {
+      await reader.cancel();
+    } catch {
+      // Stream may already be closed or aborted
+    }
+  };
+
+  const hasBufferedDoneMarker = (text: string): boolean =>
+    text
+      .split(/\r?\n/)
+      .some((raw) => raw.trim().replace(/^data:\s*/, "") === "[DONE]" && raw.trim().startsWith("data:"));
 
   const processEventBlock = (block: string): boolean => {
     const lines = block.split(/\r?\n/);
@@ -372,6 +386,7 @@ export async function streamChatCompletion(
       }
       const finishReason = extractFinishReason(parsed);
       if (finishReason) {
+        sawFinishReason = true;
         options.onFinishReason?.(finishReason);
       }
       const usage = extractUsageInfo(parsed);
@@ -386,12 +401,47 @@ export async function streamChatCompletion(
     return false;
   };
 
+  const readNextChunk = async (
+    timeoutMs: number | null
+  ): Promise<ReadableStreamReadResult<Uint8Array> | "timeout"> => {
+    if (timeoutMs === null) {
+      return reader.read();
+    }
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise<"timeout">((resolve) => {
+          timerId = setTimeout(() => resolve("timeout"), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+    }
+  };
+
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const readResult = await readNextChunk(sawFinishReason ? 150 : null);
+      if (readResult === "timeout") {
+        // Terminal `finish_reason` already arrived; auto-complete even if WebView holds `[DONE]`
+        if (buffer.trim()) {
+          processEventBlock(buffer);
+          buffer = "";
+        }
+        receivedDone = true;
+        await cancelReaderSafely();
+        return fullContent;
+      }
+      const { value, done } = readResult;
       if (done) {
         if (buffer.trim()) {
           processEventBlock(buffer);
+        }
+        if (sawFinishReason) {
+          receivedDone = true;
         }
         break;
       }
@@ -400,6 +450,15 @@ export async function streamChatCompletion(
       buffer = blocks.pop() ?? "";
       for (const block of blocks) {
         if (processEventBlock(block)) {
+          await cancelReaderSafely();
+          return fullContent;
+        }
+      }
+      if (hasBufferedDoneMarker(buffer)) {
+        const trailing = buffer;
+        buffer = "";
+        if (processEventBlock(trailing)) {
+          await cancelReaderSafely();
           return fullContent;
         }
       }

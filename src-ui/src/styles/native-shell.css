@@ -1243,10 +1243,21 @@ pre {
   display: block;
   max-width: 100%;
   max-height: 380px;
+  min-width: 120px;
+  min-height: 120px;
   width: auto;
   height: auto;
   object-fit: contain;
   background: #0d1117;
+}
+
+.chat-md-media-card--loading {
+  padding: 12px 14px;
+}
+
+.chat-md-media-loading-label {
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .chat-md-media-footer {

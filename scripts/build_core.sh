@@ -157,17 +157,48 @@ esac
     --hidden-import llama_cpp \
     --hidden-import iroh \
     --hidden-import diffusers \
+    --hidden-import transformers \
+    --hidden-import accelerate \
     --hidden-import gguf \
+    --hidden-import safetensors \
+    --hidden-import sentencepiece \
+    --hidden-import google.protobuf \
     --hidden-import PIL \
     --hidden-import imageio \
     --hidden-import imageio_ffmpeg \
     --collect-all llama_cpp \
     --collect-all iroh \
     --collect-data imageio_ffmpeg \
+    --collect-submodules diffusers \
+    --collect-submodules transformers \
+    --collect-submodules accelerate \
+    --collect-submodules gguf \
+    --collect-submodules safetensors \
+    --collect-submodules sentencepiece \
     --collect-submodules zeroconf \
     --collect-submodules shard_engine \
     --collect-submodules models \
     --collect-submodules p2p \
+    --copy-metadata diffusers \
+    --copy-metadata transformers \
+    --copy-metadata accelerate \
+    --copy-metadata gguf \
+    --copy-metadata safetensors \
+    --copy-metadata huggingface-hub \
+    --copy-metadata tokenizers \
+    --copy-metadata sentencepiece \
+    --copy-metadata protobuf \
+    --copy-metadata torch \
+    --copy-metadata numpy \
+    --copy-metadata Pillow \
+    --copy-metadata regex \
+    --copy-metadata packaging \
+    --copy-metadata requests \
+    --copy-metadata tqdm \
+    --copy-metadata filelock \
+    --copy-metadata pyyaml \
+    --copy-metadata imageio \
+    --copy-metadata imageio-ffmpeg \
     "${PYINSTALLER_EXTRA_ARGS[@]}" \
     "${CORE_DIR}/main.py"
 )
@@ -195,6 +226,28 @@ if [[ "${CLI_ONLY}" != "true" ]]; then
   cp -f "${BUILT_BINARY}" "${SIDECAR_TARGET}"
   chmod +x "${SIDECAR_TARGET}"
   echo "==> Tauri Sidecar binary ready   : ${SIDECAR_TARGET}"
+
+  for TAURI_BUILD_DIR in "${REPO_ROOT}/src-tauri/target/debug" "${REPO_ROOT}/src-tauri/target/release"; do
+    if [[ -d "${TAURI_BUILD_DIR}" ]]; then
+      cp -f "${BUILT_BINARY}" "${TAURI_BUILD_DIR}/core-engine${EXT}"
+      chmod +x "${TAURI_BUILD_DIR}/core-engine${EXT}"
+      echo "==> Synced Tauri target sidecar  : ${TAURI_BUILD_DIR}/core-engine${EXT}"
+    fi
+  done
+
+  if [[ -d "${REPO_ROOT}/src-tauri/target/release/bundle/macos" ]]; then
+    for APP_BUNDLE in "${REPO_ROOT}/src-tauri/target/release/bundle/macos"/*.app; do
+      if [[ -d "${APP_BUNDLE}/Contents/MacOS" ]]; then
+        cp -f "${BUILT_BINARY}" "${APP_BUNDLE}/Contents/MacOS/core-engine"
+        chmod +x "${APP_BUNDLE}/Contents/MacOS/core-engine"
+        if command -v codesign >/dev/null 2>&1; then
+          codesign --force --sign - "${APP_BUNDLE}/Contents/MacOS/core-engine" >/dev/null 2>&1 || true
+          codesign --force --deep --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+        fi
+        echo "==> Synced macOS bundle sidecar  : ${APP_BUNDLE}/Contents/MacOS/core-engine"
+      fi
+    done
+  fi
 fi
 
 if [[ -z "${EXT}" ]] && command -v tar >/dev/null 2>&1; then

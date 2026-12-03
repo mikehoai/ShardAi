@@ -727,7 +727,8 @@ function parseInline(text: string, keyPrefix = "in", depth = 0): React.ReactNode
                   data-testid="chat-generated-image"
                   src={rawUrl}
                   alt={alt}
-                  loading="lazy"
+                  loading="eager"
+                  decoding="async"
                   className="chat-md-generated-image"
                 />
                 <span className="chat-md-media-footer">
@@ -748,6 +749,33 @@ function parseInline(text: string, keyPrefix = "in", depth = 0): React.ReactNode
           }
           i = closeParen + 1;
           continue;
+        }
+
+        // Incomplete streaming media embed (e.g. P2P chunked `data:image/png;base64,...` before closing `)`)
+        const partialUrlPrefix = text
+          .slice(closeBracket + 2, Math.min(text.length, closeBracket + 64))
+          .trimStart()
+          .toLowerCase();
+        if (
+          partialUrlPrefix.startsWith("data:image/") ||
+          partialUrlPrefix.startsWith("data:video/") ||
+          partialUrlPrefix.includes("/v1/media/")
+        ) {
+          const alt = text.slice(i + 2, closeBracket).trim() || "Generated media";
+          flushPlain();
+          nodes.push(
+            <span
+              key={nextKey()}
+              className="chat-md-media-card chat-md-media-card--loading"
+              data-testid="chat-generated-media-loading"
+            >
+              <span className="chat-md-media-loading-label">
+                Receiving {alt}...
+              </span>
+            </span>
+          );
+          i = text.length;
+          break;
         }
       }
     }

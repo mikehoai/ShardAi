@@ -128,12 +128,12 @@ def test_resolve_gguf_in_models_dir_resolves_catalog_id_and_repo_id_when_filenam
     assert downloader.resolve_gguf_in_models_dir("deepseek-r1-distill-llama-8b", None) == expected
     assert downloader.resolve_gguf_in_models_dir("deepseek-r1-distill-llama-8b", "   ") == expected
     assert (
-        downloader.resolve_gguf_in_models_dir("bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF", None)
+        downloader.resolve_gguf_in_models_dir("unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF", None)
         == expected
     )
     assert (
         downloader.resolve_gguf_in_models_dir(
-            "https://huggingface.co/bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF",
+            "https://huggingface.co/unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
             None,
         )
         == expected
@@ -442,7 +442,7 @@ async def test_hf_catalog_and_is_model_cached_reject_non_gguf_over_1mb_and_redow
     )
 
     assert len(hf_calls) == 1
-    assert hf_calls[0][0] == "bartowski/DeepSeek-R1-Distill-Llama-8B-GGUF"
+    assert hf_calls[0][0] == "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF"
     assert hf_calls[0][1] == "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf"
     assert downloaded_path == catalog_target
     assert has_gguf_magic(downloaded_path)
@@ -1052,15 +1052,23 @@ def test_catalog_endpoint_and_cache_preserve_task_and_category_end_to_end(
     assert cached_by_id["wan-2.1"]["task"] == "video"
     assert cached_by_id["qwen-vl"]["task"] == "multimodal"
 
-    # 3. Default catalog fallback includes valid task types ("text" and "multimodal")
+    # 3. Default catalog fallback includes all valid task types ("text", "multimodal", "image", "video")
     downloader.catalog_cache_path.unlink()
     default_res = client.get("/models/catalog")
     assert default_res.status_code == 200
     default_body = default_res.json()
     assert default_body["source"] == "default"
     assert default_body["count"] == len(DEFAULT_CATALOG_MODELS)
-    assert all(item["task"] in ("text", "multimodal") for item in default_body["models"])
-    assert {item["task"] for item in default_body["models"]} == {"text", "multimodal"}
+    assert all(
+        item["task"] in ("text", "multimodal", "image", "video")
+        for item in default_body["models"]
+    )
+    assert {item["task"] for item in default_body["models"]} == {
+        "text",
+        "multimodal",
+        "image",
+        "video",
+    }
 
 
 @pytest.mark.asyncio
@@ -1525,108 +1533,82 @@ def test_featured_unsloth_models_in_default_catalog_and_endpoint_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """All 8 featured Unsloth GGUF models sanitize cleanly and surface via `GET /models/catalog` fallback."""
+    """All 25 Unsloth GGUF models sanitize cleanly, report accurate Q4 sizes, and upgrade legacy cache entries."""
     monkeypatch.setenv("SHARDAI_ENABLE_TRACKER", "false")
     downloader = _make_downloader(tmp_path)
     runtime.model_downloader = downloader
 
-    expected_unsloth = [
+    # Every default catalog model must point to an official ungated unsloth/*-GGUF repo
+    assert len(DEFAULT_CATALOG_MODELS) == 25
+    assert all(str(m["repo_id"]).startswith("unsloth/") for m in DEFAULT_CATALOG_MODELS)
+    assert DEFAULT_CATALOG_MODELS[0]["id"] == "deepseek-r1-distill-llama-8b"
+    assert DEFAULT_CATALOG_MODELS[0]["estimated_ram_gb"] == 4.6
+
+    expected_samples = [
+        (
+            "deepseek-r1-distill-llama-8b",
+            "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
+            "DeepSeek-R1-Distill-Llama-8B-Q4_K_M.gguf",
+            None,
+            None,
+            4.6,
+            "text",
+            "llm",
+        ),
+        (
+            "qwen2.5-vl-7b",
+            "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
+            "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+            "mmproj-F16.gguf",
+            "vision",
+            4.4,
+            "multimodal",
+            "vision",
+        ),
+        (
+            "flux-1-schnell",
+            "unsloth/FLUX.1-schnell-GGUF",
+            "flux1-schnell-Q4_K_M.gguf",
+            None,
+            None,
+            6.9,
+            "image",
+            "image-generation",
+        ),
+        (
+            "wan-2.2-ti2v-5b",
+            "unsloth/Wan2.2-TI2V-5B-GGUF",
+            "Wan2.2-TI2V-5B-Q4_K_M.gguf",
+            None,
+            None,
+            3.2,
+            "video",
+            "video-generation",
+        ),
+        (
+            "qwen-3.8-27b",
+            "unsloth/Qwen3.8-27B-GGUF",
+            "Qwen3.8-27B-UD-Q4_K_M.gguf",
+            "mmproj-F16.gguf",
+            "vision",
+            15.4,
+            "multimodal",
+            "llm",
+        ),
         (
             "deepseek-v4.1-flash",
             "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
             "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1017-UD-Q4_K_XL-00001-of-00009.gguf",
             "mmproj-F16.gguf",
             "vision",
-            470.0,
+            466.3,
             "multimodal",
             "llm",
-        ),
-        (
-            "qwen-3.8-27b",
-            "unsloth/Qwen3.8-27B-GGUF",
-            "Qwen3.8-27B-UD-Q4_K_XL.gguf",
-            "mmproj-F16.gguf",
-            "vision",
-            18.0,
-            "multimodal",
-            "llm",
-        ),
-        (
-            "deepseek-v4-pro-0813",
-            "unsloth/DeepSeek-V4-Pro-0813-GGUF",
-            "UD-Q4_K_XL/DeepSeek-V4-Pro-0813-UD-Q4_K_XL-00001-of-00020.gguf",
-            None,
-            None,
-            795.0,
-            "text",
-            "llm",
-        ),
-        (
-            "nemotron-3.5-lightning-30b-a3b",
-            "unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF",
-            "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q4_K_M.gguf",
-            None,
-            None,
-            24.5,
-            "text",
-            "llm",
-        ),
-        (
-            "qwen-3.8-2.4t-a95b",
-            "unsloth/Qwen3.8-2.4T-A95B-GGUF",
-            "UD-IQ4_XS/Qwen3.8-2.4T-A95B-UD-IQ4_XS-00001-of-00029.gguf",
-            None,
-            None,
-            1225.0,
-            "text",
-            "llm",
-        ),
-        (
-            "muse-glimmer-30b",
-            "unsloth/Muse-Glimmer-30B-GGUF",
-            "Muse-Glimmer-30B-UD-Q4_K_XL.gguf",
-            "mmproj-Muse-Glimmer-30B-Q8_0.gguf",
-            "vision",
-            17.0,
-            "multimodal",
-            "llm",
-        ),
-        (
-            "deepseek-v4-flash-0731",
-            "unsloth/DeepSeek-V4-Flash-0731-GGUF",
-            "UD-Q4_K_XL/DeepSeek-V4-Flash-0731-UD-Q4_K_XL-00001-of-00005.gguf",
-            None,
-            None,
-            146.0,
-            "text",
-            "llm",
-        ),
-        (
-            "minimax-h3",
-            "unsloth/MiniMax-H3-GGUF",
-            "qwen3vl_32b_minimax_h3-Q4_K_M.gguf",
-            None,
-            "vision",
-            18.0,
-            "multimodal",
-            "vision",
         ),
     ]
 
-    catalog_ids = [entry["id"] for entry in DEFAULT_CATALOG_MODELS]
-    assert catalog_ids[:8] == [item[0] for item in expected_unsloth]
-    assert "deepseek-r1-distill-qwen-14b" not in catalog_ids
-    for preserved_id in (
-        "deepseek-r1-distill-llama-8b",
-        "qwen-2.5-coder-7b",
-        "qwen-2.5-coder-32b",
-        "llama-3.1-8b",
-        "gemma-2-9b",
-    ):
-        assert preserved_id in catalog_ids
-
     sanitized = sanitize_catalog_entries(DEFAULT_CATALOG_MODELS)
-    assert len(sanitized) == len(DEFAULT_CATALOG_MODELS) == 13
+    assert len(sanitized) == len(DEFAULT_CATALOG_MODELS) == 25
     for entry in sanitized:
         CatalogModelItem.model_validate(entry)
 
@@ -1634,7 +1616,7 @@ def test_featured_unsloth_models_in_default_catalog_and_endpoint_fallback(
     assert res.status_code == 200
     body = res.json()
     assert body["source"] == "default"
-    assert body["count"] == 13
+    assert body["count"] == 25
     by_id = {m["id"]: m for m in body["models"]}
 
     for (
@@ -1646,7 +1628,7 @@ def test_featured_unsloth_models_in_default_catalog_and_endpoint_fallback(
         ram_gb,
         task,
         category,
-    ) in expected_unsloth:
+    ) in expected_samples:
         item = by_id[model_id]
         assert item["repo_id"] == repo_id
         assert item["filename"] == filename
@@ -1655,6 +1637,74 @@ def test_featured_unsloth_models_in_default_catalog_and_endpoint_fallback(
         assert item["estimated_ram_gb"] == ram_gb
         assert item["task"] == task
         assert item["category"] == category
+
+    # Legacy broken/inflated cache entries upgrade automatically while custom entries stay intact
+    legacy_entries = [
+        {
+            "id": "minimax-01",
+            "name": "MiniMax-01 (Swarm Edition)",
+            "repo_id": "bartowski/MiniMax-Text-01-GGUF",
+            "filename": "MiniMax-Text-01-Q4_K_M.gguf",
+            "estimated_ram_gb": 24.0,
+            "enabled": True,
+            "task": "text",
+            "category": "llm",
+        },
+        {
+            "id": "flux-1-schnell",
+            "name": "FLUX.1 Schnell",
+            "repo_id": "city96/FLUX.1-schnell-gguf",
+            "filename": "flux1-schnell-Q4_K_M.gguf",
+            "estimated_ram_gb": 12.0,
+            "enabled": True,
+            "task": "image",
+            "category": "image-generation",
+        },
+        {
+            "id": "qwen2.5-vl-7b",
+            "name": "Qwen2.5-VL 7B Instruct (Vision/Video)",
+            "repo_id": "bartowski/Qwen2.5-VL-7B-Instruct-GGUF",
+            "filename": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+            "mmproj_filename": "mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf",
+            "modality": "vision",
+            "estimated_ram_gb": 6.2,
+            "enabled": True,
+            "task": "multimodal",
+            "category": "vision",
+        },
+        {
+            "id": "qwen-3.8-27b",
+            "name": "Qwen3.8-27B",
+            "repo_id": "unsloth/Qwen3.8-27B-GGUF",
+            "filename": "Qwen3.8-27B-UD-Q4_K_XL.gguf",
+            "mmproj_filename": "mmproj-F16.gguf",
+            "modality": "vision",
+            "estimated_ram_gb": 18.0,
+            "enabled": True,
+            "task": "multimodal",
+            "category": "llm",
+        },
+        {
+            "id": "custom-team-model",
+            "name": "Custom Team Model",
+            "repo_id": "acme/Custom-GGUF",
+            "filename": "custom-Q4_K_M.gguf",
+            "estimated_ram_gb": 3.8,
+            "enabled": True,
+            "task": "text",
+            "category": "llm",
+        },
+    ]
+    upgraded = sanitize_catalog_entries(legacy_entries)
+    upgraded_by_id = {m["id"]: m for m in upgraded}
+    assert "minimax-01" not in upgraded_by_id
+    assert upgraded_by_id["flux-1-schnell"]["repo_id"] == "unsloth/FLUX.1-schnell-GGUF"
+    assert upgraded_by_id["flux-1-schnell"]["estimated_ram_gb"] == 6.9
+    assert upgraded_by_id["qwen2.5-vl-7b"]["repo_id"] == "unsloth/Qwen2.5-VL-7B-Instruct-GGUF"
+    assert upgraded_by_id["qwen2.5-vl-7b"]["estimated_ram_gb"] == 4.4
+    assert upgraded_by_id["qwen-3.8-27b"]["filename"] == "Qwen3.8-27B-UD-Q4_K_M.gguf"
+    assert upgraded_by_id["qwen-3.8-27b"]["estimated_ram_gb"] == 15.4
+    assert upgraded_by_id["custom-team-model"]["repo_id"] == "acme/Custom-GGUF"
 
     # Subdirectory GGUF path resolution stays anchored inside models_dir
     resolved_sub = downloader.resolve_gguf_in_models_dir("deepseek-v4.1-flash", None)

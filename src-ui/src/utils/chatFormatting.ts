@@ -246,6 +246,14 @@ const PROSE_THINK_TOKEN_RE = /<(\/?)think\s*>/gi;
  * `<reasoning>`, `[THINK]`, `<|START_THINKING|>`, Harmony `analysis` channel, or orphan `</think>`)
  * from the final Markdown answer while preserving code blocks and inline backticks.
  */
+function isInlineGeneratedMediaMarkdown(rawContent: string): boolean {
+  if (rawContent.length < 32 || !rawContent.startsWith("![")) {
+    return false;
+  }
+  const head = rawContent.slice(0, 256);
+  return head.includes("](data:image/") || head.includes("](data:video/");
+}
+
 export function parseThinkingContent(
   rawContent: string,
   isStreaming: boolean = false
@@ -255,6 +263,15 @@ export function parseThinkingContent(
       hasThinking: false,
       thinking: "",
       answer: "",
+      isThinkingInProgress: false,
+    };
+  }
+
+  if (isInlineGeneratedMediaMarkdown(rawContent)) {
+    return {
+      hasThinking: false,
+      thinking: "",
+      answer: rawContent,
       isThinkingInProgress: false,
     };
   }
@@ -369,6 +386,9 @@ export function extractCleanAssistantAnswer(rawContent: string): string {
 
 /** Deterministic fallback token estimate when exact SSE usage metadata is absent. */
 export function estimateTokenCount(text: string): number {
+  if (isInlineGeneratedMediaMarkdown(text)) {
+    return 1;
+  }
   const cleaned = text.trim();
   if (!cleaned) {
     return 0;

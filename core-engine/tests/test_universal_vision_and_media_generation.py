@@ -433,3 +433,183 @@ async def test_two_node_p2p_sharded_vision_multimodal_prefill_and_non_head_proxy
         await runtime.stop_p2p_listener()
         if head.model_runner is not None:
             head.model_runner.release()
+
+
+def test_flux2_klein_gguf_header_override_ungated_config_and_pyinstaller_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`flux-2-klein-4b` GGUF (`general.architecture='flux'`) routes to `Flux2KleinPipeline` with ungated config."""
+    import struct
+    from PIL import Image
+    import diffusers  # type: ignore[import-not-found]
+    from models.media_generator import UniversalMediaGenerator, _infer_gguf_media_family_from_header
+
+    monkeypatch.setenv("SHARDAI_OFFLINE_MODE", "false")
+    monkeypatch.setenv("SHARDAI_TORCH_DEVICE", "cpu")
+
+    # Build a valid >1MB GGUF v3 file whose `general.architecture` is `'flux'`
+    import gguf  # type: ignore[import-not-found]
+    import numpy as np
+
+    gguf_file = tmp_path / "flux-2-klein-4b-Q4_K_M.gguf"
+    writer = gguf.GGUFWriter(str(gguf_file), "flux")
+    writer.add_tensor("double_blocks.0.img_attn.proj.weight", np.zeros((512, 512), dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    kind, fam, _ = _infer_gguf_media_family_from_header(gguf_file)
+    assert kind == "image"
+    assert fam == "flux2"
+
+    recorded: dict[str, Any] = {}
+
+    class _FakeFlux2Transformer:
+        @classmethod
+        def from_single_file(cls, path: str, **kwargs: Any) -> "_FakeFlux2Transformer":
+            recorded["transformer_path"] = path
+            recorded["transformer_kwargs"] = kwargs
+            return cls()
+
+    class _FakeFlux2KleinPipeline:
+        @classmethod
+        def from_pretrained(cls, repo_id: str, **kwargs: Any) -> "_FakeFlux2KleinPipeline":
+            recorded["companion_repo"] = repo_id
+            recorded["pipe_kwargs"] = kwargs
+            return cls()
+
+        def to(self, _device: str) -> "_FakeFlux2KleinPipeline":
+            return self
+
+        def __call__(
+            self,
+            prompt: str = "",
+            num_inference_steps: int = 50,
+            guidance_scale: float = 4.0,
+            width: int = 512,
+            height: int = 512,
+        ) -> Any:
+            recorded["call"] = {
+                "prompt": prompt,
+                "num_inference_steps": num_inference_steps,
+                "guidance_scale": guidance_scale,
+                "width": width,
+                "height": height,
+            }
+
+            class _Out:
+                images = [Image.new("RGB", (width, height), color=(42, 128, 200))]
+
+            return _Out()
+
+    monkeypatch.setattr(diffusers, "Flux2Transformer2DModel", _FakeFlux2Transformer)
+    monkeypatch.setattr(diffusers, "Flux2KleinPipeline", _FakeFlux2KleinPipeline)
+
+    gen = UniversalMediaGenerator(
+        model_id="unsloth/FLUX.2-klein-4B-GGUF",
+        model_path=gguf_file,
+        media_kind="image",
+        media_dir=tmp_path / "media",
+    )
+    artifact = gen.generate(prompt="Two astronauts on Mars")
+    assert artifact.file_path.is_file()
+    assert recorded["companion_repo"] == "unsloth/FLUX.2-klein-4B"
+    assert recorded["transformer_kwargs"]["config"] == "unsloth/FLUX.2-klein-4B"
+    assert recorded["transformer_kwargs"]["subfolder"] == "transformer"
+    assert recorded["call"]["num_inference_steps"] == 4
+    # Klein uses its native default CFG scale (4.0), NOT forced 0.0
+    assert recorded["call"]["guidance_scale"] == 4.0
+
+    # Verify PyInstaller scripts bundle diffusers/transformers/gguf submodules & metadata
+    repo_root = Path(__file__).resolve().parents[2]
+    for script_rel in ("scripts/build_core.sh", "scripts/build_core.ps1"):
+        script_text = (repo_root / script_rel).read_text(encoding="utf-8")
+        for required_tok in (
+            "diffusers",
+            "transformers",
+            "accelerate",
+            "gguf",
+            "--collect-submodules",
+            "--copy-metadata",
+        ):
+            assert required_tok in script_text
+
+
+@pytest.mark.asyncio
+async def test_sse_media_stream_breaks_immediately_on_is_eos_and_mps_skips_cpu_offload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SSE media stream must exit on `is_eos=True` without extra `__anext__` and skip MPS CPU offload."""
+    from models.media_generator import UniversalMediaGenerator
+
+    # 1. Verify Apple Silicon MPS places pipeline directly on unified memory without slow CPU offload hooks
+    events: list[str] = []
+
+    class _DummyPipe:
+        def enable_model_cpu_offload(self, **_kwargs: Any) -> None:
+            events.append("cpu_offload")
+
+        def to(self, dev: str) -> "_DummyPipe":
+            events.append(f"to:{dev}")
+            return self
+
+    mps_gen = UniversalMediaGenerator(
+        model_id="unsloth/FLUX.2-klein-4B-GGUF",
+        model_path=None,
+        media_kind="image",
+        max_ram_mb=4096,
+        media_dir=tmp_path / "mps_media",
+    )
+    mps_gen._configure_pipeline_memory(_DummyPipe(), "mps")
+    assert events == ["to:mps"]
+
+    # 2. Verify `_openai_sse_stream` breaks immediately on `is_eos=True` and sets `nosniff`
+    anext_calls = 0
+
+    async def _fake_media_stream(**_kwargs: Any) -> Any:
+        nonlocal anext_calls
+        anext_calls += 1
+        yield (
+            "req-media-1",
+            0,
+            0,
+            "![Generated Image (512x512)](http://127.0.0.1:8000/v1/media/gen_abc123.png)",
+            True,
+        )
+        # If `_openai_sse_stream` failed to `break` on `is_eos=True`, this line would execute!
+        anext_calls += 1
+
+    runtime.state = NodeState.RUNNING
+    runtime.model_id = "unsloth/FLUX.2-klein-4B-GGUF"
+    runtime.session_token = "sk-shard-media-sse"
+    runtime.is_swarm_ready = True
+    runtime.coverage_percent = 100.0
+    runtime.model_runner = ShardModelRunner(
+        model_id="unsloth/FLUX.2-klein-4B-GGUF",
+        shard_layer_start=0,
+        shard_layer_end=31,
+        total_layers=32,
+    )
+    monkeypatch.setattr(runtime, "stream_p2p_pipeline_tokens", _fake_media_stream)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://127.0.0.1:8000"
+    ) as async_client:
+        res = await async_client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer sk-shard-media-sse"},
+            json={
+                "model": "unsloth/FLUX.2-klein-4B-GGUF",
+                "messages": [{"role": "user", "content": "A cute orange kitten"}],
+                "stream": True,
+            },
+        )
+        assert res.status_code == 200
+        assert res.headers.get("x-content-type-options") == "nosniff"
+        assert "![Generated Image (512x512)](http://127.0.0.1:8000/v1/media/gen_abc123.png)" in res.text
+        assert '"finish_reason": "stop"' in res.text or '"finish_reason":"stop"' in res.text
+        assert "data: [DONE]" in res.text
+        assert anext_calls == 1

@@ -5819,6 +5819,7 @@ async def openai_chat_completions(
                             if not token_text:
                                 if is_eos:
                                     last_step_was_empty_eos = True
+                                    break
                                 continue
                             last_step_was_empty_eos = False
                             streamed_completion_tokens += 1
@@ -5846,6 +5847,8 @@ async def openai_chat_completions(
                                 yield f"data: {content_chunk}\n\n"
                             if not is_media_stream and normalizer.stopped:
                                 stream_stop_event.set()
+                                break
+                            if is_eos:
                                 break
                     finally:
                         if next_task is not None and not next_task.done():
@@ -5972,6 +5975,7 @@ async def openai_chat_completions(
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
+                "X-Content-Type-Options": "nosniff",
             },
             on_close=stream_stop_event.set,
         )
@@ -6004,6 +6008,7 @@ async def openai_chat_completions(
                 if not token_text:
                     if is_eos:
                         non_stream_last_empty_eos = True
+                        break
                     continue
                 non_stream_last_empty_eos = False
                 collected_tokens.append(token_text)
@@ -6012,6 +6017,8 @@ async def openai_chat_completions(
                     if non_stream_normalizer.stopped:
                         non_stream_stop_event.set()
                         break
+                if is_eos:
+                    break
     except asyncio.CancelledError:
         non_stream_stop_event.set()
         raise
@@ -6631,6 +6638,7 @@ async def generate_stream(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
+            "X-Content-Type-Options": "nosniff",
         },
         on_close=stream_stop_event.set,
     )

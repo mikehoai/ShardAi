@@ -9,6 +9,8 @@ import {
   parseHeadingLine,
   triggerMediaDownload,
 } from "../components/MarkdownMessage";
+import { streamChatCompletion } from "../services/engineApi";
+import { estimateTokenCount, parseThinkingContent } from "../utils/chatFormatting";
 
 describe("MarkdownMessage linear O(N) ATX heading parser (Issue #84)", () => {
   it("parses and renders standard # through ###### headings", () => {
@@ -313,5 +315,103 @@ describe("MarkdownMessage loopback media allowlist & safe download (Issue #116)"
       clickSpy.mockRestore();
       createSpy.mockRestore();
     }
+  });
+
+  it("renders generated images with eager loading and shows a placeholder while base64 media streams", () => {
+    const partialBase64 = `![Generated Image (512x512)](data:image/png;base64,${"A".repeat(8192)}`;
+    const { rerender, container } = render(
+      <MarkdownMessage content={partialBase64} isStreaming={true} />
+    );
+    expect(screen.getByTestId("chat-generated-media-loading")).toBeDefined();
+    expect(container.textContent).not.toContain("AAAA");
+    expect(parseThinkingContent(partialBase64, true).answer).toBe(partialBase64);
+    expect(estimateTokenCount(partialBase64)).toBe(1);
+
+    const completeImg = "![Generated Image (512x512)](http://127.0.0.1:8000/v1/media/gen_eager_01.png)";
+    rerender(<MarkdownMessage content={completeImg} isStreaming={false} />);
+    const img = screen.getByTestId("chat-generated-image");
+    expect(img.getAttribute("loading")).toBe("eager");
+    expect(img.getAttribute("decoding")).toBe("async");
+  });
+
+  it("auto-completes streamChatCompletion on [DONE] or buffered finish_reason=stop and cancels reader", async () => {
+    const encoder = new TextEncoder();
+    let cancelledCount = 0;
+
+    // Case 1: Standard SSE media completion -> cancels reader immediately on [DONE]
+    const sseChunks = [
+      'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{"content":"![Generated Image](http://127.0.0.1:8000/v1/media/gen_1.png)"},"finish_reason":null}]}\n\n',
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}\n\n',
+      "data: [DONE]\n\n",
+    ];
+    const stream1 = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of sseChunks) {
+          controller.enqueue(encoder.encode(chunk));
+        }
+      },
+      cancel() {
+        cancelledCount += 1;
+      },
+    });
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(stream1, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        })
+      );
+
+    const tokens1: string[] = [];
+    let finish1: string | null = null;
+    const out1 = await streamChatCompletion({
+      apiBaseUrl: "http://127.0.0.1:8000/v1",
+      apiKey: "sk-test",
+      model: "unsloth/FLUX.2-klein-4B-GGUF",
+      messages: [{ role: "user", content: "cat" }],
+      onToken: (t) => tokens1.push(t),
+      onFinishReason: (r) => {
+        finish1 = r;
+      },
+    });
+    expect(out1).toBe("![Generated Image](http://127.0.0.1:8000/v1/media/gen_1.png)");
+    expect(tokens1).toEqual(["![Generated Image](http://127.0.0.1:8000/v1/media/gen_1.png)"]);
+    expect(finish1).toBe("stop");
+    expect(cancelledCount).toBe(1);
+
+    // Case 2: WebView holds final 14-byte `data: [DONE]\n\n` on keep-alive socket after `finish_reason: "stop"`
+    const stream2 = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"choices":[{"index":0,"delta":{"content":"![Generated Image](http://127.0.0.1:8000/v1/media/gen_2.png)"},"finish_reason":null}]}\n\n' +
+              'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+          )
+        );
+        // Intentionally never enqueue `[DONE]` or close controller to simulate WebView socket coalescing
+      },
+      cancel() {
+        cancelledCount += 1;
+      },
+    });
+    fetchSpy.mockResolvedValueOnce(
+      new Response(stream2, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      })
+    );
+
+    const out2 = await streamChatCompletion({
+      apiBaseUrl: "http://127.0.0.1:8000/v1",
+      apiKey: "sk-test",
+      model: "unsloth/FLUX.2-klein-4B-GGUF",
+      messages: [{ role: "user", content: "dog" }],
+      onToken: () => {},
+    });
+    expect(out2).toBe("![Generated Image](http://127.0.0.1:8000/v1/media/gen_2.png)");
+    expect(cancelledCount).toBe(2);
+    fetchSpy.mockRestore();
   });
 });

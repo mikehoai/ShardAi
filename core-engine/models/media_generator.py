@@ -218,8 +218,16 @@ def _infer_gguf_media_family_from_header(gguf_path: Path) -> tuple[MediaKind | N
                 break
 
     if arch in VIDEO_GGUF_ARCHITECTURES:
+        lowered_name = gguf_path.name.lower()
+        if arch in ("ltx", "ltxv") and ("ltx-2" in lowered_name or "ltx2" in lowered_name):
+            return "video", "ltx2", base_repo
         return "video", arch, base_repo
     if arch in IMAGE_GGUF_ARCHITECTURES:
+        lowered_name = gguf_path.name.lower()
+        if arch == "flux" and (
+            "flux.2" in lowered_name or "flux-2" in lowered_name or "flux2" in lowered_name
+        ):
+            return "image", "flux2", base_repo
         return "image", arch, base_repo
 
     tensor_names = list(idx.tensors.keys())
@@ -538,41 +546,52 @@ class UniversalMediaGenerator:
             return pipe.to("cuda")
 
         if device == "mps":
+            # Apple Silicon shares unified physical RAM between CPU and MPS, so
+            # `enable_model_cpu_offload` saves no system memory while copying multi-GB
+            # text encoders across storage views (~3 minutes overhead per prompt).
             return pipe.to("mps")
 
         return pipe.to("cpu")
 
+    @staticmethod
+    def _load_single_file_transformer(
+        transformer_cls: Any,
+        gguf_path: Path,
+        quant_cfg: Any,
+        dtype: torch.dtype,
+        companion_repo: str,
+    ) -> Any:
+        """Load a GGUF DiT transformer using ungated `companion_repo` config to avoid gated defaults."""
+        try:
+            return transformer_cls.from_single_file(
+                str(gguf_path),
+                quantization_config=quant_cfg,
+                torch_dtype=dtype,
+                config=companion_repo,
+                subfolder="transformer",
+            )
+        except TypeError:
+            # Support simplified test mocks whose `from_single_file` omits `config`/`subfolder`
+            return transformer_cls.from_single_file(
+                str(gguf_path),
+                quantization_config=quant_cfg,
+                torch_dtype=dtype,
+            )
+
     def _load_gguf_pipeline(self, gguf_path: Path, has_input_image: bool) -> Any:
         """Load a quantized `.gguf` Diffusion/Video model via `diffusers` `GGUFQuantizationConfig`."""
-        from diffusers import (  # type: ignore[import-not-found]
-            CogVideoXImageToVideoPipeline,
-            CogVideoXPipeline,
-            CogVideoXTransformer3DModel,
-            DiffusionPipeline,
-            FluxImg2ImgPipeline,
-            FluxPipeline,
-            FluxTransformer2DModel,
-            GGUFQuantizationConfig,
-            HunyuanVideoPipeline,
-            HunyuanVideoTransformer3DModel,
-            LTXImageToVideoPipeline,
-            LTXPipeline,
-            LTXVideoTransformer3DModel,
-            SD3Transformer2DModel,
-            StableDiffusion3Img2ImgPipeline,
-            StableDiffusion3Pipeline,
-            StableDiffusionPipeline,
-            StableDiffusionXLPipeline,
-            WanImageToVideoPipeline,
-            WanPipeline,
-            WanTransformer3DModel,
-        )
+        from diffusers import GGUFQuantizationConfig  # type: ignore[import-not-found]
 
         device, dtype = _select_diffusion_device_and_dtype()
         self._device, self._dtype = device, dtype
 
         _kind, hdr_family, hdr_repo = _infer_gguf_media_family_from_header(gguf_path)
         combined = f"{self.model_id} {gguf_path.name}".lower()
+        if "flux.2" in combined or "flux-2" in combined or "flux2" in combined:
+            hdr_family = "flux2"
+        elif "ltx-2" in combined or "ltx2" in combined:
+            hdr_family = "ltx2"
+
         family = hdr_family or (
             "flux2"
             if ("flux.2" in combined or "flux-2" in combined or "flux2" in combined)
@@ -614,10 +633,8 @@ class UniversalMediaGenerator:
                 Flux2Transformer2DModel,
             )
 
-            transformer = Flux2Transformer2DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            transformer = self._load_single_file_transformer(
+                Flux2Transformer2DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             pipe_cls = Flux2KleinPipeline if "klein" in combined else Flux2Pipeline
             pipe = pipe_cls.from_pretrained(
@@ -626,10 +643,14 @@ class UniversalMediaGenerator:
                 torch_dtype=dtype,
             )
         elif family == "flux":
-            transformer = FluxTransformer2DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            from diffusers import (  # type: ignore[import-not-found]
+                FluxImg2ImgPipeline,
+                FluxPipeline,
+                FluxTransformer2DModel,
+            )
+
+            transformer = self._load_single_file_transformer(
+                FluxTransformer2DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             pipe_cls = FluxImg2ImgPipeline if has_input_image else FluxPipeline
             pipe = pipe_cls.from_pretrained(
@@ -643,10 +664,8 @@ class UniversalMediaGenerator:
                 QwenImageTransformer2DModel,
             )
 
-            transformer = QwenImageTransformer2DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            transformer = self._load_single_file_transformer(
+                QwenImageTransformer2DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             pipe = QwenImagePipeline.from_pretrained(
                 companion_repo,
@@ -659,10 +678,8 @@ class UniversalMediaGenerator:
                 ZImageTransformer2DModel,
             )
 
-            transformer = ZImageTransformer2DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            transformer = self._load_single_file_transformer(
+                ZImageTransformer2DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             pipe = ZImagePipeline.from_pretrained(
                 companion_repo,
@@ -670,10 +687,14 @@ class UniversalMediaGenerator:
                 torch_dtype=dtype,
             )
         elif family == "sd3":
-            transformer = SD3Transformer2DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            from diffusers import (  # type: ignore[import-not-found]
+                SD3Transformer2DModel,
+                StableDiffusion3Img2ImgPipeline,
+                StableDiffusion3Pipeline,
+            )
+
+            transformer = self._load_single_file_transformer(
+                SD3Transformer2DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             pipe_cls = (
                 StableDiffusion3Img2ImgPipeline
@@ -686,10 +707,14 @@ class UniversalMediaGenerator:
                 torch_dtype=dtype,
             )
         elif family == "wan":
-            transformer = WanTransformer3DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            from diffusers import (  # type: ignore[import-not-found]
+                WanImageToVideoPipeline,
+                WanPipeline,
+                WanTransformer3DModel,
+            )
+
+            transformer = self._load_single_file_transformer(
+                WanTransformer3DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             is_ti2v_unified = "wan2.2-ti2v" in companion_repo.lower() or "ti2v-5b" in combined
             pipe_cls = (
@@ -703,10 +728,14 @@ class UniversalMediaGenerator:
                 torch_dtype=dtype,
             )
         elif family in ("cogvideo", "cogvideox"):
-            transformer = CogVideoXTransformer3DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            from diffusers import (  # type: ignore[import-not-found]
+                CogVideoXImageToVideoPipeline,
+                CogVideoXPipeline,
+                CogVideoXTransformer3DModel,
+            )
+
+            transformer = self._load_single_file_transformer(
+                CogVideoXTransformer3DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             pipe_cls = (
                 CogVideoXImageToVideoPipeline if has_input_image else CogVideoXPipeline
@@ -723,10 +752,8 @@ class UniversalMediaGenerator:
                 LTX2VideoTransformer3DModel,
             )
 
-            transformer = LTX2VideoTransformer3DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            transformer = self._load_single_file_transformer(
+                LTX2VideoTransformer3DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             pipe_cls = LTX2ImageToVideoPipeline if has_input_image else LTX2Pipeline
             pipe = pipe_cls.from_pretrained(
@@ -735,10 +762,14 @@ class UniversalMediaGenerator:
                 torch_dtype=dtype,
             )
         elif family in ("ltx", "ltxv"):
-            transformer = LTXVideoTransformer3DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            from diffusers import (  # type: ignore[import-not-found]
+                LTXImageToVideoPipeline,
+                LTXPipeline,
+                LTXVideoTransformer3DModel,
+            )
+
+            transformer = self._load_single_file_transformer(
+                LTXVideoTransformer3DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             pipe_cls = LTXImageToVideoPipeline if has_input_image else LTXPipeline
             pipe = pipe_cls.from_pretrained(
@@ -747,10 +778,13 @@ class UniversalMediaGenerator:
                 torch_dtype=dtype,
             )
         elif family in ("hunyuan-video", "hunyuan_video"):
-            transformer = HunyuanVideoTransformer3DModel.from_single_file(
-                str(gguf_path),
-                quantization_config=quant_cfg,
-                torch_dtype=dtype,
+            from diffusers import (  # type: ignore[import-not-found]
+                HunyuanVideoPipeline,
+                HunyuanVideoTransformer3DModel,
+            )
+
+            transformer = self._load_single_file_transformer(
+                HunyuanVideoTransformer3DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
             pipe = HunyuanVideoPipeline.from_pretrained(
                 companion_repo,
@@ -758,17 +792,22 @@ class UniversalMediaGenerator:
                 torch_dtype=dtype,
             )
         elif family == "sdxl":
+            from diffusers import StableDiffusionXLPipeline  # type: ignore[import-not-found]
+
             pipe = StableDiffusionXLPipeline.from_single_file(
                 str(gguf_path),
                 torch_dtype=dtype,
             )
         elif family in ("sd1", "sd", "stable-diffusion"):
+            from diffusers import StableDiffusionPipeline  # type: ignore[import-not-found]
+
             pipe = StableDiffusionPipeline.from_single_file(
                 str(gguf_path),
                 torch_dtype=dtype,
             )
         else:
-            # Generic `DiffusionPipeline` fallback for future GGUF-enabled architectures
+            from diffusers import DiffusionPipeline  # type: ignore[import-not-found]
+
             pipe = DiffusionPipeline.from_pretrained(
                 companion_repo,
                 torch_dtype=dtype,
@@ -780,14 +819,6 @@ class UniversalMediaGenerator:
         """Lazily initialize or adapt the underlying `diffusers` pipeline."""
         if self._pipe is not None and self._loaded_mode_has_image == has_input_image:
             return self._pipe
-
-        from diffusers import (  # type: ignore[import-not-found]
-            AutoPipelineForImage2Image,
-            AutoPipelineForText2Image,
-            DiffusionPipeline,
-            StableDiffusionPipeline,
-            StableDiffusionXLPipeline,
-        )
 
         self._release_pipe_unlocked()
         device, dtype = _select_diffusion_device_and_dtype()
@@ -806,6 +837,11 @@ class UniversalMediaGenerator:
                 self._loaded_mode_has_image = has_input_image
                 return self._pipe
             if suffix in (".safetensors", ".ckpt"):
+                from diffusers import (  # type: ignore[import-not-found]
+                    StableDiffusionPipeline,
+                    StableDiffusionXLPipeline,
+                )
+
                 cls_choice = (
                     StableDiffusionXLPipeline
                     if "xl" in self.model_path.name.lower()
@@ -816,8 +852,15 @@ class UniversalMediaGenerator:
                 self._loaded_mode_has_image = has_input_image
                 return self._pipe
 
+        from diffusers import DiffusionPipeline  # type: ignore[import-not-found]
+
         if self.media_kind == "image":
             try:
+                from diffusers import (  # type: ignore[import-not-found]
+                    AutoPipelineForImage2Image,
+                    AutoPipelineForText2Image,
+                )
+
                 auto_cls = (
                     AutoPipelineForImage2Image if has_input_image else AutoPipelineForText2Image
                 )
@@ -893,7 +936,11 @@ class UniversalMediaGenerator:
             pipe = self._ensure_pipeline_loaded(has_input_image=init_pil_image is not None)
             combined_name = f"{self.model_id} {self.model_path.name if self.model_path else ''}".lower()
             is_fast_distilled = any(
-                tok in combined_name for tok in ("schnell", "turbo", "lightning", "hyper", "lcm")
+                tok in combined_name
+                for tok in ("schnell", "klein", "distilled", "turbo", "lightning", "hyper", "lcm")
+            )
+            is_zero_cfg_distilled = any(
+                tok in combined_name for tok in ("schnell", "sdxl-turbo", "sd-turbo")
             )
 
             default_steps = (
@@ -915,7 +962,7 @@ class UniversalMediaGenerator:
                 call_kwargs["negative_prompt"] = negative_prompt
             if guidance_scale is not None and ("guidance_scale" in accepted or has_var_kw):
                 call_kwargs["guidance_scale"] = float(guidance_scale)
-            elif is_fast_distilled and "guidance_scale" in accepted:
+            elif is_zero_cfg_distilled and "guidance_scale" in accepted:
                 call_kwargs["guidance_scale"] = 0.0
             if init_pil_image is not None and ("image" in accepted or has_var_kw):
                 call_kwargs["image"] = init_pil_image
@@ -1019,6 +1066,13 @@ class UniversalMediaGenerator:
             self._loaded_mode_has_image = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            elif (
+                hasattr(torch, "mps")
+                and hasattr(torch.mps, "empty_cache")
+                and hasattr(torch.backends, "mps")
+                and torch.backends.mps.is_available()
+            ):
+                torch.mps.empty_cache()
 
     def close(self) -> None:
         """Release loaded Diffusion/Video pipeline weights."""

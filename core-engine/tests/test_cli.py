@@ -108,8 +108,8 @@ def test_resolve_model_spec_maps_catalog_and_urls(tmp_path: Path) -> None:
     # 1. Shorthand catalog id
     repo_id, source_type, filename = resolve_model_spec("llama-3.1-8b")
     assert source_type == ModelSourceType.CATALOG
-    assert "Meta-Llama-3.1-8B-Instruct" in repo_id
-    assert filename == "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf"
+    assert repo_id == "unsloth/Llama-3.1-8B-Instruct-GGUF"
+    assert filename == "Llama-3.1-8B-Instruct-Q4_K_M.gguf"
 
     # 2. Direct .gguf URL
     direct_url = "https://example.com/models/test-model-q4.gguf"
