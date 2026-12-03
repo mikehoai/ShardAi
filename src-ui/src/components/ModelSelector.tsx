@@ -21,19 +21,80 @@ export function isVisionModel(model: {
   );
 }
 
-export function inferCustomSourceType(rawInput: string): ModelSourceType {
-  const cleaned = rawInput.trim();
-  const lowered = cleaned.toLowerCase();
-  if (!lowered.startsWith("http://") && !lowered.startsWith("https://")) {
-    return "huggingface";
+export type CatalogFunctionGroupKey =
+  | "text"
+  | "coding"
+  | "multimodal"
+  | "image"
+  | "video";
+
+export interface CatalogModelGroup {
+  key: CatalogFunctionGroupKey;
+  label: string;
+  models: CatalogModelItem[];
+}
+
+const CATALOG_FUNCTION_GROUPS: ReadonlyArray<{
+  key: CatalogFunctionGroupKey;
+  label: string;
+}> = [
+  { key: "text", label: "Text & Chat" },
+  { key: "coding", label: "Coding" },
+  { key: "multimodal", label: "Vision & Multimodal" },
+  { key: "image", label: "Text to Image" },
+  { key: "video", label: "Text to Video" },
+];
+
+function classifyCatalogModelGroup(model: CatalogModelItem): CatalogFunctionGroupKey {
+  const task = model.task?.trim().toLowerCase() ?? "";
+  const category = model.category?.trim().toLowerCase() ?? "";
+  if (task === "image" || category === "image-generation") {
+    return "image";
   }
-  const withoutFragment = lowered.split("#", 1)[0] ?? lowered;
-  const withoutQuery = withoutFragment.split("?", 1)[0] ?? withoutFragment;
+  if (task === "video" || category === "video-generation") {
+    return "video";
+  }
+  if (task === "multimodal" || isVisionModel(model)) {
+    return "multimodal";
+  }
+  if (category === "coding") {
+    return "coding";
+  }
+  return "text";
+}
+
+/** Group catalog models into functional categories sorted by estimated RAM within each group. */
+export function groupCatalogModelsByFunction(
+  models: readonly CatalogModelItem[]
+): CatalogModelGroup[] {
+  const buckets = new Map<CatalogFunctionGroupKey, CatalogModelItem[]>();
+  for (const def of CATALOG_FUNCTION_GROUPS) {
+    buckets.set(def.key, []);
+  }
+  for (const item of models) {
+    buckets.get(classifyCatalogModelGroup(item))?.push(item);
+  }
+  return CATALOG_FUNCTION_GROUPS.map((def) => {
+    const items = buckets.get(def.key) ?? [];
+    items.sort((a, b) => {
+      const ramA = Number.isFinite(a.estimated_ram_gb) ? a.estimated_ram_gb : Number.MAX_SAFE_INTEGER;
+      const ramB = Number.isFinite(b.estimated_ram_gb) ? b.estimated_ram_gb : Number.MAX_SAFE_INTEGER;
+      if (ramA !== ramB) {
+        return ramA - ramB;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return { key: def.key, label: def.label, models: items };
+  }).filter((group) => group.models.length > 0);
+}
+
+export function inferCustomSourceType(rawInput: string): ModelSourceType {
+  const lowered = rawInput.trim().toLowerCase();
   if (
-    !withoutQuery.includes("huggingface.co/") ||
-    withoutQuery.includes("/resolve/") ||
-    withoutQuery.includes("/blob/") ||
-    withoutQuery.endsWith(".gguf")
+    (lowered.startsWith("http://") || lowered.startsWith("https://")) &&
+    (!lowered.includes("huggingface.co/") ||
+      lowered.includes("/resolve/") ||
+      lowered.endsWith(".gguf"))
   ) {
     return "direct_url";
   }
@@ -47,8 +108,6 @@ export function resolveModelSelection(params: {
   modelInput: string;
   customFilename: string;
   localFilePath: string;
-  customMmproj?: string;
-  localMmprojPath?: string;
 }): ResolvedModelSelection {
   const {
     modelTab,
@@ -57,8 +116,6 @@ export function resolveModelSelection(params: {
     modelInput,
     customFilename,
     localFilePath,
-    customMmproj,
-    localMmprojPath,
   } = params;
 
   if (modelTab === "catalog") {
@@ -85,7 +142,7 @@ export function resolveModelSelection(params: {
       model: localFilePath.trim(),
       sourceType: "local_file",
       filename: null,
-      mmprojFilename: localMmprojPath?.trim() || null,
+      mmprojFilename: null,
     };
   }
 
@@ -95,7 +152,7 @@ export function resolveModelSelection(params: {
     model: customModel,
     sourceType: detectedType,
     filename: detectedType === "huggingface" ? customFilename.trim() || null : null,
-    mmprojFilename: customMmproj?.trim() || null,
+    mmprojFilename: null,
   };
 }
 
@@ -110,8 +167,6 @@ export interface ModelSelectorProps {
   modelInput: string;
   customFilename: string;
   localFilePath: string;
-  customMmproj?: string;
-  localMmprojPath?: string;
   disabled: boolean;
   isDesktopShell?: boolean;
   marginBottom?: string;
@@ -122,9 +177,6 @@ export interface ModelSelectorProps {
   onCustomFilenameChange: (value: string) => void;
   onLocalFilePathChange: (value: string) => void;
   onBrowseLocalFile: (triggerFallbackInput: () => void) => void;
-  onCustomMmprojChange?: (value: string) => void;
-  onLocalMmprojPathChange?: (value: string) => void;
-  onBrowseLocalMmproj?: (triggerFallbackInput: () => void) => void;
 }
 
 export const ModelSelector: React.FC<ModelSelectorProps> = ({
@@ -138,8 +190,6 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   modelInput,
   customFilename,
   localFilePath,
-  customMmproj = "",
-  localMmprojPath = "",
   disabled,
   isDesktopShell,
   marginBottom = "16px",
@@ -150,12 +200,8 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
   onCustomFilenameChange,
   onLocalFilePathChange,
   onBrowseLocalFile,
-  onCustomMmprojChange,
-  onLocalMmprojPathChange,
-  onBrowseLocalMmproj,
 }) => {
   const localFileInputRef = useRef<HTMLInputElement | null>(null);
-  const localMmprojInputRef = useRef<HTMLInputElement | null>(null);
   const tid = (name: string): string => `${testIdPrefix}${name}`;
   const resolvedIsDesktopShell =
     isDesktopShell ??
@@ -287,18 +333,22 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
                   : "No catalog models loaded yet — click Refresh"}
               </option>
             ) : (
-              catalogModels.map((item) => {
-                const displayGb = Number.isFinite(item.estimated_ram_gb)
-                  ? Number(item.estimated_ram_gb.toFixed(1))
-                  : item.estimated_ram_gb;
-                return (
-                  <option key={item.id} value={item.id}>
-                    {item.name}
-                    {isVisionModel(item) ? " — 👁️ Vision / Video" : ""} (~
-                    {displayGb} GB)
-                  </option>
-                );
-              })
+              groupCatalogModelsByFunction(catalogModels).map((group) => (
+                <optgroup key={group.key} label={group.label}>
+                  {group.models.map((item) => {
+                    const displayGb = Number.isFinite(item.estimated_ram_gb)
+                      ? Number(item.estimated_ram_gb.toFixed(1))
+                      : item.estimated_ram_gb;
+                    return (
+                      <option key={item.id} value={item.id}>
+                        {item.name}
+                        {isVisionModel(item) ? " — 👁️ Vision / Video" : ""} (~
+                        {displayGb} GB)
+                      </option>
+                    );
+                  })}
+                </optgroup>
+              ))
             )}
           </select>
           <button
@@ -338,22 +388,6 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
               disabled={disabled}
               onChange={(e) => onCustomFilenameChange(e.target.value)}
               placeholder="Optional .gguf filename (leave blank to auto-pick Q4_K_M)"
-              style={{ fontSize: "12px" }}
-            />
-          )}
-          {onCustomMmprojChange && (
-            <input
-              type="text"
-              data-testid={tid("custom-mmproj-input")}
-              className="native-input"
-              value={customMmproj}
-              disabled={disabled}
-              onChange={(e) => onCustomMmprojChange(e.target.value)}
-              placeholder={
-                inferCustomSourceType(modelInput) === "direct_url"
-                  ? "Optional Vision mmproj .gguf URL or local path (leave blank for LLM / Image / Video)"
-                  : "Optional Vision mmproj .gguf filename or URL (auto-detected if blank)"
-              }
               style={{ fontSize: "12px" }}
             />
           )}
@@ -402,49 +436,6 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
               Browse (.gguf)
             </button>
           </div>
-          {onLocalMmprojPathChange && (
-            <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-              <input
-                type="text"
-                data-testid={tid("local-mmproj-input")}
-                className="native-input"
-                value={localMmprojPath}
-                disabled={disabled}
-                onChange={(e) => onLocalMmprojPathChange(e.target.value)}
-                placeholder="Optional Vision mmproj .gguf path or URL (auto-detected if in same folder)"
-                style={{ flex: 1, fontSize: "12px" }}
-              />
-              <input
-                ref={localMmprojInputRef}
-                type="file"
-                accept=".gguf"
-                aria-hidden="true"
-                tabIndex={-1}
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    const fileWithPath = file as File & { path?: string };
-                    onLocalMmprojPathChange(fileWithPath.path ?? file.name);
-                  }
-                }}
-              />
-              {onBrowseLocalMmproj && (
-                <button
-                  type="button"
-                  data-testid={tid("browse-mmproj-btn")}
-                  className="native-btn"
-                  disabled={disabled}
-                  onClick={() =>
-                    onBrowseLocalMmproj(() => localMmprojInputRef.current?.click())
-                  }
-                  style={{ fontSize: "12px" }}
-                >
-                  Browse mmproj
-                </button>
-              )}
-            </div>
-          )}
           {!resolvedIsDesktopShell && (
             <div
               role="note"
