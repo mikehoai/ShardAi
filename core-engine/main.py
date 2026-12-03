@@ -55,6 +55,7 @@ from models.downloader import (
     DownloadProgressEvent,
     ModelDownloader,
     compute_model_fingerprint,
+    is_direct_gguf_url,
     is_offline_mode,
     is_partial_gguf_shard,
     is_valid_gguf_file,
@@ -66,6 +67,7 @@ from models.downloader import (
 )
 from models.media_generator import (
     MAX_INLINE_P2P_MEDIA_BYTES,
+    detect_generative_media_kind,
     format_generated_media_markdown,
     get_media_output_dir,
     prune_media_directory,
@@ -4540,11 +4542,19 @@ async def stream_model_download(
             raise ValueError("model_id cannot be empty.")
         if source_type == ModelSourceType.DIRECT_URL or (
             source_type in (ModelSourceType.CATALOG, ModelSourceType.HUGGINGFACE)
-            and (cleaned_id.lower().startswith("http://") or cleaned_id.lower().startswith("https://"))
-            and ("huggingface.co/" not in cleaned_id.lower() or "/resolve/" in cleaned_id.lower() or cleaned_id.lower().endswith(".gguf"))
+            and is_direct_gguf_url(cleaned_id)
         ):
             runtime.model_downloader.resolve_direct_url_path(cleaned_id, filename=filename)
-        elif source_type == ModelSourceType.LOCAL_FILE:
+        elif source_type == ModelSourceType.LOCAL_FILE or (
+            source_type in (ModelSourceType.CATALOG, ModelSourceType.HUGGINGFACE)
+            and Path(cleaned_id).suffix.lower() == ".gguf"
+            and (
+                Path(cleaned_id).is_absolute()
+                or Path(cleaned_id).expanduser().exists()
+                or cleaned_id.startswith((".", "~"))
+                or "\\" in cleaned_id
+            )
+        ):
             runtime.model_downloader.resolve_safe_local_model_path(cleaned_id)
         elif not is_offline_mode() and Path(cleaned_id).suffix.lower() != ".gguf":
             runtime.model_downloader.resolve_safe_model_dir(cleaned_id)
@@ -5202,6 +5212,16 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
 
         max_layers_can_hold = layer_plan.n_layers
         final_start = max(0, min(target_start, final_total_layers - 1))
+        is_generative_media_solo = (
+            not discovered_peers
+            and not request.exact_shard_range
+            and final_start == 0
+            and detect_generative_media_kind(request.model_id, str(local_model_path)) is not None
+        )
+        if is_generative_media_solo:
+            # Generative Diffusion/Video models run the full pipeline on Head (with GPU/MPS/CPU offload)
+            max_layers_can_hold = final_total_layers
+            target_end = final_total_layers - 1
         ram_capped_end = min(
             final_total_layers - 1,
             final_start + max_layers_can_hold - 1,

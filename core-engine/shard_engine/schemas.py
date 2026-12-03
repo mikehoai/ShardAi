@@ -8,6 +8,7 @@ import re
 import secrets
 import socket
 from typing import Any, Literal
+from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -243,7 +244,7 @@ class StartNodeRequest(BaseModel):
     model_id: str = Field(
         default="meta-llama/Llama-3.1-8B-Instruct",
         min_length=1,
-        max_length=1024,
+        max_length=2048,
         description="Catalog repo_id, custom HF repo/URL, direct .gguf URL, or local .gguf path",
     )
     source_type: ModelSourceType = Field(
@@ -257,8 +258,8 @@ class StartNodeRequest(BaseModel):
     )
     mmproj_filename: str | None = Field(
         default=None,
-        max_length=512,
-        description="Optional multimodal projector (.gguf) filename for Vision models",
+        max_length=2048,
+        description="Optional multimodal projector (.gguf) filename, local path, or direct URL for Vision models",
     )
     network_mode: NetworkMode = Field(
         default=NetworkMode.INTERNET,
@@ -356,13 +357,14 @@ class StartNodeRequest(BaseModel):
         cleaned = value.strip()
         # Normalize HuggingFace repository URLs into `owner/repo`, while preserving direct file URLs
         lowered = cleaned.lower()
+        parsed_path_lower = urlparse(cleaned).path.lower() if "://" in cleaned else lowered
         if (
             (lowered.startswith("https://huggingface.co/") or lowered.startswith("http://huggingface.co/"))
-            and "/resolve/" not in lowered
-            and "/blob/" not in lowered
-            and not lowered.endswith(".gguf")
+            and "/resolve/" not in parsed_path_lower
+            and "/blob/" not in parsed_path_lower
+            and not parsed_path_lower.endswith(".gguf")
         ):
-            parts = cleaned.split("huggingface.co/", 1)[1].strip("/").split("/")
+            parts = urlparse(cleaned).path.strip("/").split("/")
             if len(parts) >= 2:
                 return f"{parts[0]}/{parts[1]}"
         return cleaned

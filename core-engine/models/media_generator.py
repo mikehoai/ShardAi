@@ -134,8 +134,42 @@ _IMAGE_NAME_HINTS: tuple[str, ...] = (
 _GATED_COMPANION_REPO_MIRRORS: dict[str, str] = {
     "black-forest-labs/flux.1-schnell": "unsloth/FLUX.1-schnell",
     "black-forest-labs/flux.1-dev": "unsloth/FLUX.1-dev",
+    "black-forest-labs/flux.2-dev": "unsloth/FLUX.2-klein-4B",
     "stabilityai/stable-diffusion-3.5-medium": "adamo1139/stable-diffusion-3.5-medium-ungated",
+    "stabilityai/stable-diffusion-3.5-large": "adamo1139/stable-diffusion-3.5-medium-ungated",
+    "stabilityai/stable-diffusion-3-medium-diffusers": "adamo1139/stable-diffusion-3.5-medium-ungated",
 }
+
+_DIFFUSION_TENSOR_PREFIXES: tuple[str, ...] = (
+    "model.diffusion_model.",
+    "double_blocks.",
+    "single_blocks.",
+    "joint_blocks.",
+    "transformer_blocks.0.",
+    "patch_embedding.",
+    "patchify_proj.",
+    "input_blocks.0.",
+    "down_blocks.0.",
+    "cap_embedder.",
+    "double_stream_blocks.",
+    "single_stream_modulation.",
+    "early_stream_modulations.",
+    "distilled_guidance_layer.",
+    "txtfusion.",
+    "token_refiner.blocks.",
+    "layers.0.adaLN_modulation.",
+    "net.x_embedder.",
+    "txt_in.individual_token_refiner.",
+    "txt_in.text_norm.",
+    "av_ca_a2v_gate_adaln_single.",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _TensorShapeStub:
+    """Zero-copy tensor stub exposing `.shape` for `diffusers` architecture inference."""
+
+    shape: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +230,123 @@ def resolve_safe_media_file(filename: str, media_dir: Path | None = None) -> Pat
     return candidate
 
 
+def _has_diffusion_tensor_signature(tensor_names: Sequence[str]) -> bool:
+    """Return True if GGUF tensor keys match Diffusion/DiT/UNet weights (and not LLM/CLIP GGUFs)."""
+    if not tensor_names:
+        return False
+    for name in tensor_names:
+        if name == "token_embd.weight" or name.startswith(("blk.0.", "v.blk.", "mm.")):
+            return False
+    return any(
+        any(t.startswith(prefix) for prefix in _DIFFUSION_TENSOR_PREFIXES)
+        for t in tensor_names
+    )
+
+
+def _infer_diffusers_signature_from_tensors(
+    tensors: Any,
+    lowered_name: str,
+    base_repo: str | None,
+) -> tuple[MediaKind | None, str | None, str | None]:
+    """Use `diffusers` single-file tensor signatures + shape stubs to identify ANY DiT/UNet GGUF."""
+    tensor_names = list(tensors.keys())
+    if not _has_diffusion_tensor_signature(tensor_names):
+        return None, None, None
+
+    # Check architectures whose keys are not in `CHECKPOINT_KEY_NAMES` before `infer_diffusers_model_type`
+    if any("txt_in.text_norm." in t for t in tensor_names):
+        return "image", "qwen_image_21", base_repo or "Qwen/Qwen-Image-2.1"
+    if any("img_mlp.net." in t for t in tensor_names):
+        return "image", "qwen_image", base_repo or "Qwen/Qwen-Image"
+    if any(t.startswith("transformer_blocks.0.") for t in tensor_names) and any(
+        "ofs_embed" in t or "patch_embed.proj" in t for t in tensor_names
+    ):
+        return "video", "cogvideox", base_repo
+
+    try:
+        from diffusers.loaders.single_file_utils import (  # type: ignore[import-not-found]
+            DIFFUSERS_DEFAULT_PIPELINE_PATHS,
+            infer_diffusers_model_type,
+        )
+
+        stub_ckpt = {k: _TensorShapeStub(tuple(v.shape_pt)) for k, v in tensors.items()}
+        mtype = str(infer_diffusers_model_type(stub_ckpt) or "").strip()
+        default_entry = DIFFUSERS_DEFAULT_PIPELINE_PATHS.get(mtype) or {}
+        inferred_repo = str(default_entry.get("pretrained_model_name_or_path") or "").strip() or None
+    except Exception:
+        mtype = ""
+        inferred_repo = None
+
+    effective_repo = base_repo or inferred_repo
+    if mtype == "qwen-image-2.1":
+        return "image", "qwen_image_21", effective_repo or "Qwen/Qwen-Image-2.1"
+    if mtype == "flux-2-dev":
+        return "image", "flux2", base_repo
+    if mtype.startswith("flux-3"):
+        return "image", "flux3", effective_repo
+    if mtype.startswith("flux"):
+        return "image", "flux", effective_repo
+    if mtype.startswith("sd3"):
+        return "image", "sd3", effective_repo
+    if mtype.startswith("wan"):
+        return "video", "wan", effective_repo
+    if mtype.startswith("ltx2"):
+        return "video", "ltx2", effective_repo or "Lightricks/LTX-2"
+    if mtype.startswith("ltx-video"):
+        return "video", "ltxv", effective_repo
+    if mtype == "hunyuan-video":
+        return "video", "hunyuan-video", effective_repo
+    if mtype.startswith("mochi"):
+        return "video", "mochi", effective_repo
+    if mtype.startswith("z-image"):
+        return "image", "z_image", effective_repo
+    if mtype in ("xl_base", "xl_refiner", "xl_inpaint", "playground-v2-5"):
+        return "image", "sdxl", effective_repo
+    if mtype in ("v1", "v2", "inpainting", "inpainting_v2"):
+        if any(
+            t.startswith(("input_blocks.0.", "model.diffusion_model.input_blocks.0.", "down_blocks.0."))
+            for t in tensor_names
+        ):
+            if any(t.startswith(("middle_block.", "model.diffusion_model.middle_block.")) for t in tensor_names) and (
+                "xl" in lowered_name or mtype.startswith("xl")
+            ):
+                return "image", "sdxl", effective_repo
+            if any(t.startswith("input_blocks.0.") for t in tensor_names) and any(
+                t.startswith("middle_block.") for t in tensor_names
+            ):
+                return "image", "sdxl", effective_repo
+            return "image", "sd1", effective_repo
+        # Unknown new DiT whose keys aren't SD1 UNet: fall through to generic DiT family
+        kind_guess: MediaKind = (
+            "video" if any(tok in lowered_name for tok in _VIDEO_NAME_HINTS) else "image"
+        )
+        return kind_guess, "generic_dit", base_repo
+    if mtype:
+        mtype_lower = mtype.lower()
+        is_vid = any(
+            tok in mtype_lower
+            for tok in ("video", "wan", "ltx", "mochi", "hunyuan", "animatediff", "v2w", "t2w")
+        )
+        return ("video" if is_vid else "image"), mtype, effective_repo
+
+    return None, None, base_repo
+
+
+def _find_primary_weight_file_in_dir(dir_path: Path) -> Path | None:
+    """Locate a primary `.gguf` or `.safetensors` model file inside a non-`model_index.json` folder."""
+    if not dir_path.is_dir() or (dir_path / "model_index.json").is_file():
+        return None
+    for pattern in ("*.gguf", "*.safetensors", "*.ckpt"):
+        candidates = sorted(
+            p
+            for p in dir_path.glob(pattern)
+            if p.is_file() and "mmproj" not in p.name.lower() and not p.name.startswith(".")
+        )
+        if candidates:
+            return candidates[0]
+    return None
+
+
 def _infer_gguf_media_family_from_header(gguf_path: Path) -> tuple[MediaKind | None, str | None, str | None]:
     """Inspect GGUF header metadata and tensor keys to detect `(media_kind, family, base_repo_hint)`."""
     if not gguf_path.is_file() or gguf_path.stat().st_size < 32:
@@ -217,38 +368,34 @@ def _infer_gguf_media_family_from_header(gguf_path: Path) -> tuple[MediaKind | N
                 base_repo = f"{parts[0]}/{parts[1]}"
                 break
 
+    # Reject text LLM / VLM / CLIP mmproj GGUF architectures immediately
+    if arch and arch not in VIDEO_GGUF_ARCHITECTURES and arch not in IMAGE_GGUF_ARCHITECTURES:
+        return None, None, None
+
+    lowered_name = gguf_path.name.lower()
+    sig_kind, sig_family, sig_repo = _infer_diffusers_signature_from_tensors(
+        idx.tensors, lowered_name, base_repo
+    )
+
     if arch in VIDEO_GGUF_ARCHITECTURES:
-        lowered_name = gguf_path.name.lower()
+        if sig_family in ("ltx2",):
+            return "video", "ltx2", sig_repo or base_repo
         if arch in ("ltx", "ltxv") and ("ltx-2" in lowered_name or "ltx2" in lowered_name):
             return "video", "ltx2", base_repo
-        return "video", arch, base_repo
+        return "video", sig_family or arch, sig_repo or base_repo
     if arch in IMAGE_GGUF_ARCHITECTURES:
-        lowered_name = gguf_path.name.lower()
+        if sig_family in ("flux2", "flux3", "qwen_image_21", "qwen_image"):
+            return "image", sig_family, sig_repo or base_repo
         if arch == "flux" and (
             "flux.2" in lowered_name or "flux-2" in lowered_name or "flux2" in lowered_name
         ):
             return "image", "flux2", base_repo
-        return "image", arch, base_repo
+        if arch == "qwen_image" and ("2.1" in lowered_name or "2_1" in lowered_name or "image21" in lowered_name):
+            return "image", "qwen_image_21", base_repo or "Qwen/Qwen-Image-2.1"
+        return "image", sig_family or arch, sig_repo or base_repo
 
-    tensor_names = list(idx.tensors.keys())
-    if any(t.startswith("double_blocks.") for t in tensor_names) and any(
-        t.startswith("single_blocks.") for t in tensor_names
-    ):
-        return "image", "flux", base_repo
-    if any(t.startswith("joint_blocks.") for t in tensor_names):
-        return "image", "sd3", base_repo
-    if any(t.startswith("patch_embedding.") for t in tensor_names) and any(
-        t.startswith("blocks.0.self_attn.") for t in tensor_names
-    ):
-        return "video", "wan", base_repo
-    if any(t.startswith("transformer_blocks.0.") for t in tensor_names) and any(
-        "ofs_embed" in t or "patch_embed.proj" in t for t in tensor_names
-    ):
-        return "video", "cogvideox", base_repo
-    if any(t.startswith("input_blocks.0.") for t in tensor_names) and any(
-        t.startswith("middle_block.") for t in tensor_names
-    ):
-        return "image", "sdxl", base_repo
+    if sig_kind is not None:
+        return sig_kind, sig_family, sig_repo
 
     return None, None, base_repo
 
@@ -266,30 +413,36 @@ def detect_generative_media_kind(
 
     if model_path is not None:
         p = Path(model_path)
-        if p.is_dir() and (p / "model_index.json").is_file():
-            try:
-                idx_json = json.loads((p / "model_index.json").read_text(encoding="utf-8"))
-                cls_name = str(idx_json.get("_class_name") or "").lower()
-                if any(
-                    tok in cls_name
-                    for tok in (
-                        "video",
-                        "wan",
-                        "cogvideo",
-                        "ltx",
-                        "hunyuanvideo",
-                        "mochi",
-                        "allegro",
-                        "animatediff",
-                        "i2v",
-                        "t2v",
-                    )
-                ):
-                    return "video"
-                return "image"
-            except Exception:
-                return "image"
-        if p.is_file() and p.suffix.lower() == ".gguf":
+        if p.is_dir():
+            if (p / "model_index.json").is_file():
+                try:
+                    idx_json = json.loads((p / "model_index.json").read_text(encoding="utf-8"))
+                    cls_name = str(idx_json.get("_class_name") or "").lower()
+                    if any(
+                        tok in cls_name
+                        for tok in (
+                            "video",
+                            "wan",
+                            "cogvideo",
+                            "ltx",
+                            "hunyuanvideo",
+                            "mochi",
+                            "allegro",
+                            "animatediff",
+                            "i2v",
+                            "t2v",
+                        )
+                    ):
+                        return "video"
+                    return "image"
+                except Exception:
+                    return "image"
+            nested_weight = _find_primary_weight_file_in_dir(p)
+            if nested_weight is not None and nested_weight.suffix.lower() == ".gguf":
+                hdr_kind, _family, _repo = _infer_gguf_media_family_from_header(nested_weight)
+                if hdr_kind is not None:
+                    return hdr_kind
+        elif p.is_file() and p.suffix.lower() == ".gguf":
             hdr_kind, _family, _repo = _infer_gguf_media_family_from_header(p)
             if hdr_kind is not None:
                 return hdr_kind
@@ -316,21 +469,39 @@ def _resolve_companion_diffusers_repo(
     header_base_repo: str | None,
     has_input_image: bool,
 ) -> str:
-    """Resolve an ungated companion VAE/Text-Encoder/Scheduler Hugging Face repo for a `.gguf` DiT."""
+    """Resolve an ungated companion VAE/Text-Encoder/Scheduler repo or local directory for a `.gguf` DiT."""
     env_repo = os.getenv("SHARDAI_DIFFUSION_BASE_REPO", "").strip()
     if env_repo:
+        expanded_env = Path(env_repo).expanduser()
+        if expanded_env.is_dir() and (expanded_env / "model_index.json").is_file():
+            return str(expanded_env.resolve())
         return env_repo
+
+    # Support 100% offline/custom local pipelines when `model_index.json` sits next to the `.gguf`
+    if model_path.is_file() and (model_path.parent / "model_index.json").is_file():
+        return str(model_path.parent.resolve())
+
     if header_base_repo:
-        mapped = _GATED_COMPANION_REPO_MIRRORS.get(header_base_repo.strip().lower())
-        return mapped if mapped is not None else header_base_repo
+        cleaned_hdr = header_base_repo.strip()
+        mapped = _GATED_COMPANION_REPO_MIRRORS.get(cleaned_hdr.lower())
+        return mapped if mapped is not None else cleaned_hdr
 
     combined = f"{model_id} {model_path.name}".lower()
     if family in ("flux2", "flux-2") or "flux.2" in combined or "flux-2" in combined or "flux2" in combined:
         return "unsloth/FLUX.2-klein-4B"
-    if family == "flux":
-        if "dev" in combined:
+    if family == "chroma" or "chroma" in combined:
+        return "lodestones/Chroma"
+    if family in ("flux", "krea2"):
+        if "dev" in combined or family == "krea2":
             return "unsloth/FLUX.1-dev"
         return "unsloth/FLUX.1-schnell"
+    if (
+        family in ("qwen_image_21", "qwen-image-2.1")
+        or "qwen-image-2.1" in combined
+        or "qwen_image_2.1" in combined
+        or "qwenimage21" in combined
+    ):
+        return "Qwen/Qwen-Image-2.1"
     if family in ("qwen_image",) or "qwen-image" in combined or "qwen_image" in combined:
         return "Qwen/Qwen-Image"
     if family == "sd3":
@@ -339,6 +510,14 @@ def _resolve_companion_diffusers_repo(
         return "stabilityai/stable-diffusion-xl-base-1.0"
     if family in ("sd1", "sd", "stable-diffusion"):
         return "runwayml/stable-diffusion-v1-5"
+    if family == "hidream" or "hidream" in combined:
+        return "HiDream-ai/HiDream-I1-Fast"
+    if family in ("z_image", "lumina2") or "lumina" in combined or "z-image" in combined or "z_image" in combined:
+        return "Alpha-VLLM/Lumina-Image-2.0"
+    if family == "auraflow" or "auraflow" in combined:
+        return "fal/AuraFlow-v0.3"
+    if family == "sana" or "sana" in combined:
+        return "Efficient-Large-Model/Sana_1600M_1024px_BF16_diffusers"
     if family == "wan":
         if "wan2.2" in combined or "ti2v-5b" in combined:
             return "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
@@ -359,10 +538,43 @@ def _resolve_companion_diffusers_repo(
         return "Lightricks/LTX-Video"
     if family in ("hunyuan-video", "hunyuan_video"):
         return "hunyuanvideo-community/HunyuanVideo"
+    if family == "mochi" or "mochi" in combined:
+        return "genmo/mochi-1-preview"
 
-    # Generic fallback: strip `-gguf` / `_gguf` suffix if user provided a community GGUF mirror
-    cleaned_id = re.sub(r"[-_]?gguf$", "", model_id.strip(), flags=re.IGNORECASE)
-    return _GATED_COMPANION_REPO_MIRRORS.get(cleaned_id.lower(), cleaned_id)
+    # Extract `<owner>/<repo>` if `model_id` is a Hugging Face URL
+    raw_id = model_id.strip()
+    if raw_id.lower().startswith(("http://", "https://")):
+        from urllib.parse import urlparse
+
+        parsed = urlparse(raw_id)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        if host in ("huggingface.co", "www.huggingface.co"):
+            segs = [seg for seg in parsed.path.split("/") if seg]
+            if len(segs) >= 2:
+                hf_repo = re.sub(r"[-_]?gguf$", "", f"{segs[0]}/{segs[1]}", flags=re.IGNORECASE)
+                return _GATED_COMPANION_REPO_MIRRORS.get(hf_repo.lower(), hf_repo)
+        raise ValueError(
+            f"Could not infer companion Diffusers pipeline (VAE/Text-Encoder/Scheduler) for "
+            f"direct URL GGUF '{model_path.name}' (detected family='{family}'). "
+            "Set SHARDAI_DIFFUSION_BASE_REPO=<owner/repo-or-local-dir>."
+        )
+
+    # Generic fallback ONLY when `model_id` is a valid Hugging Face `owner/repo` identifier
+    if (
+        not raw_id.lower().endswith(".gguf")
+        and "\\" not in raw_id
+        and not raw_id.startswith(("/", ".", "~"))
+        and re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", raw_id)
+    ):
+        cleaned_id = re.sub(r"[-_]?gguf$", "", raw_id, flags=re.IGNORECASE)
+        return _GATED_COMPANION_REPO_MIRRORS.get(cleaned_id.lower(), cleaned_id)
+
+    raise ValueError(
+        f"Could not infer companion Diffusers pipeline (VAE/Text-Encoder/Scheduler) for "
+        f"local GGUF '{model_path.name}' (detected family='{family}'). "
+        "Place a Diffusers 'model_index.json' pipeline alongside the .gguf file or "
+        "set SHARDAI_DIFFUSION_BASE_REPO=<owner/repo-or-local-dir>."
+    )
 
 
 def _select_diffusion_device_and_dtype() -> tuple[str, torch.dtype]:
@@ -522,6 +734,8 @@ class UniversalMediaGenerator:
         self._lock: threading.Lock = threading.Lock()
         self._pipe: Any | None = None
         self._loaded_mode_has_image: bool | None = None
+        self._loaded_family: str | None = None
+        self._loaded_companion_repo: str | None = None
         self._device: str = "cpu"
         self._dtype: torch.dtype = torch.float32
 
@@ -560,15 +774,16 @@ class UniversalMediaGenerator:
         quant_cfg: Any,
         dtype: torch.dtype,
         companion_repo: str,
+        subfolder: str = "transformer",
     ) -> Any:
-        """Load a GGUF DiT transformer using ungated `companion_repo` config to avoid gated defaults."""
+        """Load a GGUF DiT/UNet component using ungated `companion_repo` config to avoid gated defaults."""
         try:
             return transformer_cls.from_single_file(
                 str(gguf_path),
                 quantization_config=quant_cfg,
                 torch_dtype=dtype,
                 config=companion_repo,
-                subfolder="transformer",
+                subfolder=subfolder,
             )
         except TypeError:
             # Support simplified test mocks whose `from_single_file` omits `config`/`subfolder`
@@ -577,6 +792,65 @@ class UniversalMediaGenerator:
                 quantization_config=quant_cfg,
                 torch_dtype=dtype,
             )
+
+    def _load_dynamic_diffusers_gguf_pipeline(
+        self,
+        gguf_path: Path,
+        companion_repo: str,
+        quant_cfg: Any,
+        dtype: torch.dtype,
+        has_input_image: bool,
+    ) -> Any:
+        """Universally load ANY `diffusers` GGUF model by introspecting `companion_repo/model_index.json`."""
+        import diffusers  # type: ignore[import-not-found]
+        import inspect
+
+        model_index: dict[str, Any] = {}
+        repo_path = Path(companion_repo)
+        if repo_path.is_dir() and (repo_path / "model_index.json").is_file():
+            model_index = json.loads((repo_path / "model_index.json").read_text(encoding="utf-8"))
+        else:
+            try:
+                from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+                idx_file = hf_hub_download(repo_id=companion_repo, filename="model_index.json")
+                model_index = json.loads(Path(idx_file).read_text(encoding="utf-8"))
+            except Exception as exc:
+                logger.debug(
+                    "Could not inspect model_index.json for '%s' (%s); falling back to DiffusionPipeline.",
+                    companion_repo,
+                    exc,
+                )
+
+        comp_kwargs: dict[str, Any] = {}
+        for comp_key in ("transformer", "unet"):
+            spec = model_index.get(comp_key)
+            if isinstance(spec, list) and len(spec) >= 2 and isinstance(spec[1], str):
+                comp_cls = getattr(diffusers, spec[1], None)
+                if comp_cls is not None and hasattr(comp_cls, "from_single_file"):
+                    comp_kwargs[comp_key] = self._load_single_file_transformer(
+                        comp_cls,
+                        gguf_path,
+                        quant_cfg,
+                        dtype,
+                        companion_repo,
+                        subfolder=comp_key,
+                    )
+                    break
+
+        pipe = diffusers.DiffusionPipeline.from_pretrained(
+            companion_repo,
+            torch_dtype=dtype,
+            **comp_kwargs,
+        )
+        if has_input_image and self.media_kind == "image":
+            try:
+                sig = inspect.signature(pipe.__call__)
+                if "image" not in sig.parameters:
+                    pipe = diffusers.AutoPipelineForImage2Image.from_pipe(pipe)
+            except Exception:
+                pass
+        return pipe
 
     def _load_gguf_pipeline(self, gguf_path: Path, has_input_image: bool) -> Any:
         """Load a quantized `.gguf` Diffusion/Video model via `diffusers` `GGUFQuantizationConfig`."""
@@ -591,12 +865,24 @@ class UniversalMediaGenerator:
             hdr_family = "flux2"
         elif "ltx-2" in combined or "ltx2" in combined:
             hdr_family = "ltx2"
+        elif (
+            "qwen-image-2.1" in combined
+            or "qwen_image_2.1" in combined
+            or "qwenimage21" in combined
+        ):
+            hdr_family = "qwen_image_21"
 
         family = hdr_family or (
             "flux2"
             if ("flux.2" in combined or "flux-2" in combined or "flux2" in combined)
             else "flux"
             if "flux" in combined
+            else "qwen_image_21"
+            if (
+                "qwen-image-2.1" in combined
+                or "qwen_image_2.1" in combined
+                or "qwenimage21" in combined
+            )
             else "qwen_image"
             if ("qwen-image" in combined or "qwen_image" in combined)
             else "z_image"
@@ -616,6 +902,8 @@ class UniversalMediaGenerator:
             else "sdxl"
             if "sdxl" in combined
             else "sd1"
+            if ("sd1" in combined or "v1-5" in combined or "stable-diffusion" in combined)
+            else "generic_dit"
         )
         companion_repo = _resolve_companion_diffusers_repo(
             family=family,
@@ -624,6 +912,8 @@ class UniversalMediaGenerator:
             header_base_repo=hdr_repo,
             has_input_image=has_input_image,
         )
+        self._loaded_family = family
+        self._loaded_companion_repo = companion_repo
         quant_cfg = GGUFQuantizationConfig(compute_dtype=dtype)
 
         if family in ("flux2", "flux-2"):
@@ -636,7 +926,11 @@ class UniversalMediaGenerator:
             transformer = self._load_single_file_transformer(
                 Flux2Transformer2DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
-            pipe_cls = Flux2KleinPipeline if "klein" in combined else Flux2Pipeline
+            pipe_cls = (
+                Flux2KleinPipeline
+                if ("klein" in combined or "klein" in companion_repo.lower())
+                else Flux2Pipeline
+            )
             pipe = pipe_cls.from_pretrained(
                 companion_repo,
                 transformer=transformer,
@@ -658,8 +952,23 @@ class UniversalMediaGenerator:
                 transformer=transformer,
                 torch_dtype=dtype,
             )
+        elif family in ("qwen_image_21", "qwen-image-2.1"):
+            from diffusers import (  # type: ignore[import-not-found]
+                QwenImage21Pipeline,
+                QwenImage21Transformer2DModel,
+            )
+
+            transformer = self._load_single_file_transformer(
+                QwenImage21Transformer2DModel, gguf_path, quant_cfg, dtype, companion_repo
+            )
+            pipe = QwenImage21Pipeline.from_pretrained(
+                companion_repo,
+                transformer=transformer,
+                torch_dtype=dtype,
+            )
         elif family == "qwen_image":
             from diffusers import (  # type: ignore[import-not-found]
+                QwenImageImg2ImgPipeline,
                 QwenImagePipeline,
                 QwenImageTransformer2DModel,
             )
@@ -667,7 +976,8 @@ class UniversalMediaGenerator:
             transformer = self._load_single_file_transformer(
                 QwenImageTransformer2DModel, gguf_path, quant_cfg, dtype, companion_repo
             )
-            pipe = QwenImagePipeline.from_pretrained(
+            pipe_cls = QwenImageImg2ImgPipeline if has_input_image else QwenImagePipeline
+            pipe = pipe_cls.from_pretrained(
                 companion_repo,
                 transformer=transformer,
                 torch_dtype=dtype,
@@ -806,11 +1116,12 @@ class UniversalMediaGenerator:
                 torch_dtype=dtype,
             )
         else:
-            from diffusers import DiffusionPipeline  # type: ignore[import-not-found]
-
-            pipe = DiffusionPipeline.from_pretrained(
-                companion_repo,
-                torch_dtype=dtype,
+            pipe = self._load_dynamic_diffusers_gguf_pipeline(
+                gguf_path=gguf_path,
+                companion_repo=companion_repo,
+                quant_cfg=quant_cfg,
+                dtype=dtype,
+                has_input_image=has_input_image,
             )
 
         return self._configure_pipeline_memory(pipe, device)
@@ -824,16 +1135,22 @@ class UniversalMediaGenerator:
         device, dtype = _select_diffusion_device_and_dtype()
         self._device, self._dtype = device, dtype
 
+        effective_path = self.model_path
+        if effective_path is not None and effective_path.is_dir():
+            nested_weight = _find_primary_weight_file_in_dir(effective_path)
+            if nested_weight is not None:
+                effective_path = nested_weight
+
         target_source: str = (
-            str(self.model_path)
-            if (self.model_path is not None and self.model_path.exists())
+            str(effective_path)
+            if (effective_path is not None and effective_path.exists())
             else self.model_id
         )
 
-        if self.model_path is not None and self.model_path.is_file():
-            suffix = self.model_path.suffix.lower()
+        if effective_path is not None and effective_path.is_file():
+            suffix = effective_path.suffix.lower()
             if suffix == ".gguf":
-                self._pipe = self._load_gguf_pipeline(self.model_path, has_input_image)
+                self._pipe = self._load_gguf_pipeline(effective_path, has_input_image)
                 self._loaded_mode_has_image = has_input_image
                 return self._pipe
             if suffix in (".safetensors", ".ckpt"):
@@ -844,10 +1161,10 @@ class UniversalMediaGenerator:
 
                 cls_choice = (
                     StableDiffusionXLPipeline
-                    if "xl" in self.model_path.name.lower()
+                    if "xl" in effective_path.name.lower()
                     else StableDiffusionPipeline
                 )
-                pipe = cls_choice.from_single_file(str(self.model_path), torch_dtype=dtype)
+                pipe = cls_choice.from_single_file(str(effective_path), torch_dtype=dtype)
                 self._pipe = self._configure_pipeline_memory(pipe, device)
                 self._loaded_mode_has_image = has_input_image
                 return self._pipe
@@ -934,7 +1251,10 @@ class UniversalMediaGenerator:
 
         with self._lock:
             pipe = self._ensure_pipeline_loaded(has_input_image=init_pil_image is not None)
-            combined_name = f"{self.model_id} {self.model_path.name if self.model_path else ''}".lower()
+            combined_name = (
+                f"{self.model_id} {self.model_path.name if self.model_path else ''} "
+                f"{self._loaded_companion_repo or ''} {type(pipe).__name__}"
+            ).lower()
             is_fast_distilled = any(
                 tok in combined_name
                 for tok in ("schnell", "klein", "distilled", "turbo", "lightning", "hyper", "lcm")
@@ -943,8 +1263,14 @@ class UniversalMediaGenerator:
                 tok in combined_name for tok in ("schnell", "sdxl-turbo", "sd-turbo")
             )
 
+            is_qwen_image_21 = (
+                self._loaded_family in ("qwen_image_21", "qwen-image-2.1")
+                or "qwenimage21" in type(pipe).__name__.lower()
+                or "qwen-image-2.1" in combined_name
+                or "qwen_image_2.1" in combined_name
+            )
             default_steps = (
-                (4 if is_fast_distilled else 20)
+                (4 if is_fast_distilled else (12 if is_qwen_image_21 else 20))
                 if self.media_kind == "image"
                 else (8 if is_fast_distilled else 20)
             )
@@ -960,8 +1286,11 @@ class UniversalMediaGenerator:
                 call_kwargs["num_inference_steps"] = steps
             if negative_prompt and ("negative_prompt" in accepted or has_var_kw):
                 call_kwargs["negative_prompt"] = negative_prompt
-            if guidance_scale is not None and ("guidance_scale" in accepted or has_var_kw):
-                call_kwargs["guidance_scale"] = float(guidance_scale)
+            if guidance_scale is not None:
+                if "guidance_scale" in accepted or has_var_kw:
+                    call_kwargs["guidance_scale"] = float(guidance_scale)
+                elif "true_cfg_scale" in accepted:
+                    call_kwargs["true_cfg_scale"] = float(guidance_scale)
             elif is_zero_cfg_distilled and "guidance_scale" in accepted:
                 call_kwargs["guidance_scale"] = 0.0
             if init_pil_image is not None and ("image" in accepted or has_var_kw):
@@ -1064,6 +1393,8 @@ class UniversalMediaGenerator:
         if self._pipe is not None:
             self._pipe = None
             self._loaded_mode_has_image = None
+            self._loaded_family = None
+            self._loaded_companion_repo = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             elif (

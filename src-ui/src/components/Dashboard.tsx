@@ -407,7 +407,9 @@ export const Dashboard: React.FC = () => {
   const modalSelectedCatalogIdRef = useRef<string>(modalSelectedCatalogId);
   const [modalModel, setModalModel] = useState<string>("meta-llama/Llama-3.1-8B-Instruct");
   const [modalCustomFilename, setModalCustomFilename] = useState<string>("");
+  const [modalCustomMmproj, setModalCustomMmproj] = useState<string>("");
   const [modalLocalFilePath, setModalLocalFilePath] = useState<string>("");
+  const [modalLocalMmprojPath, setModalLocalMmprojPath] = useState<string>("");
   const [modalRoomKey, setModalRoomKey] = useState<string>("");
   const [modalUnlisted, setModalUnlisted] = useState<boolean>(false);
   const [invitePasteInput, setInvitePasteInput] = useState<string>("");
@@ -433,7 +435,9 @@ export const Dashboard: React.FC = () => {
     "meta-llama/Llama-3.1-8B-Instruct"
   );
   const [customFilename, setCustomFilename] = useState<string>("");
+  const [customMmproj, setCustomMmproj] = useState<string>("");
   const [localFilePath, setLocalFilePath] = useState<string>("");
+  const [localMmprojPath, setLocalMmprojPath] = useState<string>("");
   const [networkMode, setNetworkMode] = useState<NetworkMode>("internet");
   const [roomId, setRoomId] = useState<string>("public");
   const [roomKey, setRoomKey] = useState<string>("");
@@ -1323,6 +1327,8 @@ export const Dashboard: React.FC = () => {
       modelInput,
       customFilename,
       localFilePath,
+      customMmproj,
+      localMmprojPath,
     });
 
   const syncModelSelectionState = (
@@ -1351,6 +1357,7 @@ export const Dashboard: React.FC = () => {
     setModelTab("custom");
     setModelInput(trimmed);
     setCustomFilename("");
+    setCustomMmproj("");
     return {
       model: trimmed,
       sourceType: inferCustomSourceType(trimmed),
@@ -1404,7 +1411,9 @@ export const Dashboard: React.FC = () => {
     updateModalSelectedCatalogId(selectedCatalogId);
     setModalModel(modelInput);
     setModalCustomFilename(customFilename);
+    setModalCustomMmproj(customMmproj);
     setModalLocalFilePath(localFilePath);
+    setModalLocalMmprojPath(localMmprojPath);
     setErrorMessage(null);
     setShowRoomModal(true);
   };
@@ -1770,6 +1779,8 @@ export const Dashboard: React.FC = () => {
       modelInput: modalModel,
       customFilename: modalCustomFilename,
       localFilePath: modalLocalFilePath,
+      customMmproj: modalCustomMmproj,
+      localMmprojPath: modalLocalMmprojPath,
     });
 
     if (!resolvedModel.model) {
@@ -1795,9 +1806,11 @@ export const Dashboard: React.FC = () => {
       }
     } else if (modalModelTab === "local") {
       setLocalFilePath(resolvedModel.model);
+      setLocalMmprojPath(modalLocalMmprojPath.trim());
     } else {
       setModelInput(resolvedModel.model);
       setCustomFilename(modalCustomFilename.trim());
+      setCustomMmproj(modalCustomMmproj.trim());
     }
 
     return resolvedModel;
@@ -2374,7 +2387,9 @@ export const Dashboard: React.FC = () => {
                   selectedCatalogId={selectedCatalogId}
                   modelInput={modelInput}
                   customFilename={customFilename}
+                  customMmproj={customMmproj}
                   localFilePath={localFilePath}
+                  localMmprojPath={localMmprojPath}
                   disabled={isSharing || isBusy}
                   isDesktopShell={inTauri}
                   onTabChange={(tab) => {
@@ -2397,14 +2412,27 @@ export const Dashboard: React.FC = () => {
                     setDownloadStatusMsg("");
                   }}
                   onCustomFilenameChange={setCustomFilename}
+                  onCustomMmprojChange={setCustomMmproj}
                   onLocalFilePathChange={(value) => {
                     setLocalFilePath(value);
+                    setDownloadProgress(null);
+                    setDownloadStatusMsg("");
+                  }}
+                  onLocalMmprojPathChange={(value) => {
+                    setLocalMmprojPath(value);
                     setDownloadProgress(null);
                     setDownloadStatusMsg("");
                   }}
                   onBrowseLocalFile={(triggerFallback) =>
                     void handleBrowseGgufFile((pickedPath) => {
                       setLocalFilePath(pickedPath);
+                      setDownloadProgress(null);
+                      setDownloadStatusMsg("");
+                    }, triggerFallback)
+                  }
+                  onBrowseLocalMmproj={(triggerFallback) =>
+                    void handleBrowseGgufFile((pickedPath) => {
+                      setLocalMmprojPath(pickedPath);
                       setDownloadProgress(null);
                       setDownloadStatusMsg("");
                     }, triggerFallback)
@@ -3055,7 +3083,9 @@ export const Dashboard: React.FC = () => {
                         selectedCatalogId={modalSelectedCatalogId}
                         modelInput={modalModel}
                         customFilename={modalCustomFilename}
+                        customMmproj={modalCustomMmproj}
                         localFilePath={modalLocalFilePath}
+                        localMmprojPath={modalLocalMmprojPath}
                         disabled={isSharing || isBusy}
                         isDesktopShell={inTauri}
                         onTabChange={(tab) => {
@@ -3075,13 +3105,24 @@ export const Dashboard: React.FC = () => {
                           setErrorMessage(null);
                         }}
                         onCustomFilenameChange={setModalCustomFilename}
+                        onCustomMmprojChange={setModalCustomMmproj}
                         onLocalFilePathChange={(value) => {
                           setModalLocalFilePath(value);
+                          setErrorMessage(null);
+                        }}
+                        onLocalMmprojPathChange={(value) => {
+                          setModalLocalMmprojPath(value);
                           setErrorMessage(null);
                         }}
                         onBrowseLocalFile={(triggerFallback) =>
                           void handleBrowseGgufFile((pickedPath) => {
                             setModalLocalFilePath(pickedPath);
+                            setErrorMessage(null);
+                          }, triggerFallback)
+                        }
+                        onBrowseLocalMmproj={(triggerFallback) =>
+                          void handleBrowseGgufFile((pickedPath) => {
+                            setModalLocalMmprojPath(pickedPath);
                             setErrorMessage(null);
                           }, triggerFallback)
                         }
