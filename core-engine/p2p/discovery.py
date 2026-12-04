@@ -112,6 +112,47 @@ def _safe_float(value: str | None, default: float) -> float:
         return default
 
 
+def _select_best_peer_ipv4(addresses: list[str]) -> str:
+    """Select the best routable IPv4 from Zeroconf A records, preferring matching local subnets."""
+    cleaned = [ip.strip() for ip in addresses if isinstance(ip, str) and ip.strip()]
+    if not cleaned:
+        return "127.0.0.1"
+    if len(cleaned) == 1:
+        return cleaned[0]
+
+    non_local_link = [
+        ip
+        for ip in cleaned
+        if not ip.startswith("127.") and not ip.startswith("169.254.") and ip != "0.0.0.0"
+    ]
+    candidates = non_local_link or cleaned
+
+    try:
+        local_ips = _mdns_discovery._list_local_ipv4_addresses()
+    except Exception:
+        local_ips = []
+
+    for local_ip in local_ips:
+        octets = local_ip.split(".")
+        if len(octets) != 4:
+            continue
+        prefix_24 = f"{octets[0]}.{octets[1]}.{octets[2]}."
+        for cand in candidates:
+            if cand.startswith(prefix_24):
+                return cand
+
+    for local_ip in local_ips:
+        octets = local_ip.split(".")
+        if len(octets) != 4:
+            continue
+        prefix_16 = f"{octets[0]}.{octets[1]}."
+        for cand in candidates:
+            if cand.startswith(prefix_16):
+                return cand
+
+    return min(candidates, key=lambda ip: _mdns_discovery._ipv4_lan_priority(ip, None))
+
+
 class ZeroconfLanDiscovery:
     """Advertise this node and browse peers over standard mDNS / DNS-SD using `zeroconf`."""
 
@@ -199,7 +240,7 @@ class ZeroconfLanDiscovery:
             "role": txt.get("role") or "primary",
             "modality": normalize_beacon_modality(txt.get("modality") or txt.get("mod")),
             "announced_to_cloud": txt.get("announced_to_cloud") == "1",
-            "ip_address": addresses[0] if addresses else "127.0.0.1",
+            "ip_address": _select_best_peer_ipv4(addresses),
             "source": "zeroconf",
         }
         if raw_auth_token:
@@ -260,14 +301,18 @@ class ZeroconfLanDiscovery:
             except Exception as exc:
                 logger.debug("Ignoring zeroconf unregister error: %s", exc)
 
+    def peek_peers(self) -> list[dict[str, Any]]:
+        """Synchronously snapshot currently cached Zeroconf LAN peers with zero network I/O."""
+        own_name = self._registered_info.name if self._registered_info is not None else None
+        return [dict(peer) for name, peer in self._peers.items() if name != own_name]
+
     async def discover_peers(self, wait_seconds: float = 0.0) -> list[dict[str, Any]]:
         """Return all currently known LAN peers (optionally waiting for fresh responses)."""
         if not await self.ensure_started():
             return []
         if wait_seconds > 0:
             await asyncio.sleep(wait_seconds)
-        own_name = self._registered_info.name if self._registered_info is not None else None
-        return [dict(peer) for name, peer in self._peers.items() if name != own_name]
+        return self.peek_peers()
 
     async def close(self) -> None:
         """Stop browsing/advertising and release the multicast sockets."""

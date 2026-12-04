@@ -300,9 +300,59 @@ class _MdnsResponderProtocol(asyncio.DatagramProtocol):
             pass
 
 
+_CGNAT_V4_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_RFC1918_172_V4_NETWORK = ipaddress.IPv4Network("172.16.0.0/12")
+
+
+def _detect_default_route_ipv4() -> str | None:
+    """Query OS routing table for the primary outbound IPv4 address (no packet sent)."""
+    for target in ("8.8.8.8", "1.1.1.1"):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect((target, 80))
+            local_ip = normalize_canonical_ip(str(probe.getsockname()[0]))
+            if (
+                local_ip is not None
+                and local_ip != "0.0.0.0"
+                and not local_ip.startswith("127.")
+                and not local_ip.startswith("169.254.")
+            ):
+                return local_ip
+        except OSError:
+            pass
+        finally:
+            probe.close()
+    return None
+
+
+def _ipv4_lan_priority(
+    ip: str,
+    default_route_ip: str | None = None,
+) -> tuple[int, str]:
+    """Rank local IPv4 addresses so physical LAN/default-route NICs beat virtual adapters."""
+    if default_route_ip is not None and ip == default_route_ip:
+        return (0, ip)
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return (4, ip)
+    if ip.startswith("192.168.56.") or addr in _RFC1918_172_V4_NETWORK:
+        # VirtualBox host-only (`192.168.56.x`), Docker, WSL2, and Hyper-V virtual switches.
+        return (2, ip)
+    if ip.startswith("192.168.") or ip.startswith("10."):
+        return (1, ip)
+    if addr in _CGNAT_V4_NETWORK or addr.is_private:
+        return (3, ip)
+    return (3, ip)
+
+
 def _list_local_ipv4_addresses() -> list[str]:
-    """Return unique non-loopback local IPv4 addresses for multi-NIC LAN multicast/broadcast."""
+    """Return unique non-loopback local IPv4 addresses sorted by physical LAN priority."""
     addresses: set[str] = set()
+    default_ip = _detect_default_route_ipv4()
+    if default_ip is not None:
+        addresses.add(default_ip)
+
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = str(info[4][0])
@@ -324,7 +374,7 @@ def _list_local_ipv4_addresses() -> list[str]:
         finally:
             probe.close()
 
-    return sorted(addresses)
+    return sorted(addresses, key=lambda ip: _ipv4_lan_priority(ip, default_ip))
 
 
 class LanMdnsService:

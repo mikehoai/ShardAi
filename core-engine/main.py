@@ -19,6 +19,7 @@ import inspect
 import ipaddress
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import multiprocessing
 import os
@@ -171,6 +172,69 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("shardai.main")
+
+_DIAGNOSTIC_CODE_EXCEPTION_TYPES: tuple[type[BaseException], ...] = (
+    NameError,
+    UnboundLocalError,
+    AttributeError,
+    TypeError,
+    KeyError,
+)
+
+
+def _configure_file_logging(log_dir: Path | None = None) -> Path | None:
+    """Attach a rotating UTF-8 log file handler under `~/.shardai/logs/core-engine.log`."""
+    try:
+        resolved_dir = log_dir
+        if resolved_dir is None:
+            env_dir = os.getenv("SHARDAI_LOG_DIR", "").strip()
+            resolved_dir = (
+                Path(env_dir).expanduser()
+                if env_dir
+                else (Path.home() / ".shardai" / "logs")
+            )
+        resolved_dir.mkdir(parents=True, exist_ok=True)
+        log_file = resolved_dir / "core-engine.log"
+        resolved_target = str(log_file.resolve())
+        root_logger = logging.getLogger()
+        for existing in root_logger.handlers:
+            if isinstance(existing, RotatingFileHandler) and (
+                getattr(existing, "baseFilename", None) == resolved_target
+            ):
+                return log_file
+        file_handler = RotatingFileHandler(
+            resolved_target,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(logging.INFO)
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        )
+        root_logger.addHandler(file_handler)
+        return log_file
+    except OSError:
+        return None
+
+
+def _format_diagnostic_runtime_error(exc: Exception) -> str:
+    """Format unexpected code/library errors with `(basename.py:line in func)` without leaking paths."""
+    base_msg = str(exc) or exc.__class__.__name__
+    if not isinstance(exc, _DIAGNOSTIC_CODE_EXCEPTION_TYPES):
+        return base_msg
+    tb = exc.__traceback__
+    if tb is None:
+        return f"{exc.__class__.__name__}: {base_msg}"
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    frame = tb.tb_frame
+    filename = Path(frame.f_code.co_filename).name
+    func_name = frame.f_code.co_name
+    return f"{exc.__class__.__name__}: {base_msg} ({filename}:{tb.tb_lineno} in {func_name})"
+
+
+_configure_file_logging()
 
 NATIVE_STREAM_QUEUE_MAXSIZE: int = 64
 NATIVE_STREAM_CANCEL_JOIN_TIMEOUT_SECONDS: float = 2.0
@@ -421,9 +485,11 @@ async def _scan_all_lan_beacons(
     udp_timeout_seconds: float = 0.2,
     zeroconf_wait_seconds: float = 0.0,
 ) -> list[dict[str, Any]]:
-    """Merge LAN peers from the legacy UDP multicast probe and zeroconf DNS-SD browser.
+    """Merge LAN peers from the UDP multicast probe and zeroconf DNS-SD browser.
 
-    Deduplicated by `node_id`; zeroconf entries win because they carry the routable interface IP.
+    Deduplicated by `node_id`; non-loopback UDP source IPs win over Zeroconf so a
+    virtual adapter on the sender does not override the proven LAN subnet IP, while
+    Zeroconf still overrides loopback (`127.0.0.1`) self-entries and fills missing metadata.
     """
     udp_task = asyncio.create_task(
         lan_mdns_service.scan_lan_rooms(timeout_seconds=udp_timeout_seconds)
@@ -439,11 +505,50 @@ async def _scan_all_lan_beacons(
     except Exception as exc:
         logger.debug("UDP LAN scan error: %s", exc)
 
-    merged: dict[str, dict[str, Any]] = {}
-    for beacon in [*udp_beacons, *zc_beacons]:
+    def _is_routable_non_loopback_ip(raw_ip: Any) -> bool:
+        if not isinstance(raw_ip, str) or not raw_ip.strip():
+            return False
+        parsed = _parse_comparable_ip(raw_ip)
+        return bool(
+            parsed is not None
+            and not parsed.is_loopback
+            and not parsed.is_unspecified
+            and not parsed.is_multicast
+            and not parsed.is_link_local
+        )
+
+    udp_by_id: dict[str, dict[str, Any]] = {}
+    for beacon in udp_beacons:
+        node_key = str(beacon.get("node_id") or "")
+        if not node_key:
+            continue
+        existing = udp_by_id.get(node_key)
+        if existing is None or (
+            _is_routable_non_loopback_ip(beacon.get("ip_address"))
+            and not _is_routable_non_loopback_ip(existing.get("ip_address"))
+        ):
+            udp_by_id[node_key] = beacon
+
+    zc_by_id: dict[str, dict[str, Any]] = {}
+    for beacon in zc_beacons:
         node_key = str(beacon.get("node_id") or "")
         if node_key:
-            merged[node_key] = beacon
+            zc_by_id[node_key] = beacon
+
+    merged: dict[str, dict[str, Any]] = {}
+    for node_key in [*udp_by_id.keys(), *zc_by_id.keys()]:
+        if node_key in merged:
+            continue
+        udp_entry = udp_by_id.get(node_key)
+        zc_entry = zc_by_id.get(node_key)
+        if udp_entry is not None and _is_routable_non_loopback_ip(
+            udp_entry.get("ip_address")
+        ):
+            merged[node_key] = udp_entry
+        elif zc_entry is not None:
+            merged[node_key] = zc_entry
+        elif udp_entry is not None:
+            merged[node_key] = udp_entry
     return list(merged.values())
 
 
@@ -953,6 +1058,9 @@ class LocalNodeRuntime:
         self._queued_pipeline_requests: int = 0
         self._lifecycle_lock: asyncio.Lock | None = None
         self._lifecycle_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._last_ondemand_peer_refresh_at: float = 0.0
+        self._ondemand_peer_refresh_lock: asyncio.Lock | None = None
+        self._ondemand_peer_refresh_lock_loop: asyncio.AbstractEventLoop | None = None
         self.tracker_client: SignalingTrackerClient = SignalingTrackerClient(
             base_url=os.getenv(
                 "SHARDAI_TRACKER_URL", "https://network.shardai.online"
@@ -1421,7 +1529,12 @@ class LocalNodeRuntime:
                     ack_timeout=ack_wait,
                 )
                 return self._finalize_peer_send(peer.peer_id, "quic", frame_len, rtt_ms)
-            except PeerUnreachableError as quic_exc:
+            except (PeerUnreachableError, RuntimeError) as quic_exc:
+                if isinstance(quic_exc, RuntimeError) and not isinstance(
+                    quic_exc, PeerUnreachableError
+                ):
+                    if "unauthorized endpoint" not in str(quic_exc).lower():
+                        raise
                 logger.warning(
                     "Iroh QUIC unreachable for peer %s (%s); falling back to TCP/Relay.",
                     peer.peer_id,
@@ -1454,8 +1567,12 @@ class LocalNodeRuntime:
                         ack_timeout=ack_wait,
                     )
                     return self._finalize_peer_send(peer.peer_id, "quic", frame_len, rtt_ms)
-                except PeerUnreachableError:
-                    pass
+                except (PeerUnreachableError, RuntimeError) as fallback_quic_exc:
+                    if isinstance(fallback_quic_exc, RuntimeError) and not isinstance(
+                        fallback_quic_exc, PeerUnreachableError
+                    ):
+                        if "unauthorized endpoint" not in str(fallback_quic_exc).lower():
+                            raise
             if (
                 not self.relay_client.is_started
                 and self.state == NodeState.RUNNING
@@ -1579,6 +1696,12 @@ class LocalNodeRuntime:
             (p for p in self.peers if p.p2p_endpoint_id == remote_endpoint_id),
             None,
         )
+        if matched_peer is None:
+            await self._refresh_peers_on_demand_for_auth()
+            matched_peer = next(
+                (p for p in self.peers if p.p2p_endpoint_id == remote_endpoint_id),
+                None,
+            )
         if matched_peer is None:
             logger.warning(
                 "Rejecting QUIC frame from unauthorized EndpointId %s.",
@@ -1838,13 +1961,110 @@ class LocalNodeRuntime:
             return loopback_peers
         return []
 
+    def _get_ondemand_peer_refresh_lock(self) -> asyncio.Lock:
+        """Return the coalescing lock for on-demand auth peer refreshes."""
+        running_loop = asyncio.get_running_loop()
+        if (
+            self._ondemand_peer_refresh_lock is None
+            or self._ondemand_peer_refresh_lock_loop is not running_loop
+        ):
+            self._ondemand_peer_refresh_lock = asyncio.Lock()
+            self._ondemand_peer_refresh_lock_loop = running_loop
+        return self._ondemand_peer_refresh_lock
+
+    def _sync_lan_peers_from_zeroconf_cache(self) -> bool:
+        """Synchronously merge cached Zeroconf LAN peers matching this room without network I/O."""
+        if (
+            self.state != NodeState.RUNNING
+            or self.room_id is None
+            or not zeroconf_discovery.is_running
+        ):
+            return False
+        cached_beacons = zeroconf_discovery.peek_peers()
+        if not cached_beacons:
+            return False
+        valid_lan_peers = self._apply_peer_failover_overrides(
+            _lan_peers_for_room(
+                cached_beacons,
+                room_id=self.room_id or "public",
+                self_node_id=self.node_id,
+                total_layers=self.total_layers,
+                model_id=self.model_id,
+                is_private=self.is_private,
+                room_key_hash=self.room_key_hash,
+            )
+        )
+        if not valid_lan_peers:
+            return False
+        self._last_lan_peers = list(valid_lan_peers)
+        if self.network_status == NetworkStatus.ONLINE:
+            merged = self._merge_cloud_and_lan_peers(self.peers, valid_lan_peers)
+        else:
+            existing_ids = {p.peer_id for p in self.peers}
+            merged = [*self.peers, *[p for p in valid_lan_peers if p.peer_id not in existing_ids]]
+        changed = len(merged) != len(self.peers) or any(
+            a.ip_address != b.ip_address or a.port != b.port
+            for a, b in zip(merged, self.peers, strict=False)
+        )
+        if changed:
+            self.peers = merged
+            self.recompute_local_coverage()
+        return changed
+
+    async def _refresh_peers_on_demand_for_auth(
+        self, cooldown_seconds: float = 2.0
+    ) -> bool:
+        """Rate-limited on-demand tracker fetch so newly joined peers are authorized immediately."""
+        if (
+            self.state != NodeState.RUNNING
+            or not _is_tracker_enabled()
+            or self.network_status != NetworkStatus.ONLINE
+            or self.room_id is None
+            or self.model_id is None
+        ):
+            return False
+
+        now = time.monotonic()
+        if (now - self._last_ondemand_peer_refresh_at) < cooldown_seconds:
+            return False
+
+        async with self._get_ondemand_peer_refresh_lock():
+            now = time.monotonic()
+            if (now - self._last_ondemand_peer_refresh_at) < cooldown_seconds:
+                return False
+            self._last_ondemand_peer_refresh_at = now
+            try:
+                refreshed = await self.tracker_client.fetch_peers(
+                    model_id=self.model_id,
+                    room_id=self.room_id,
+                    room_key_hash=self.room_key_hash,
+                    node_id=self.node_id,
+                )
+            except Exception as exc:
+                logger.debug("On-demand peer auth refresh failed: %s", exc)
+                return False
+            if self.state != NodeState.RUNNING or refreshed is None:
+                return False
+            cloud_peers = self._apply_peer_failover_overrides(
+                [p for p in refreshed if p.peer_id != self.node_id]
+            )
+            self.peers = self._merge_cloud_and_lan_peers(
+                cloud_peers, self._last_lan_peers
+            )
+            self.recompute_local_coverage()
+            return True
+
     def _is_authorized_tcp_peer_ip(self, remote_ip: str | None) -> bool:
         """Authorize incoming TCP peer IP against `self.peers` only while RUNNING."""
         if self.state != NodeState.RUNNING:
             return False
         if not remote_ip:
             return False
-        return bool(self._matching_peers_with_loopback_fallback(remote_ip))
+        if self._matching_peers_with_loopback_fallback(remote_ip):
+            return True
+        if self._sync_lan_peers_from_zeroconf_cache():
+            return bool(self._matching_peers_with_loopback_fallback(remote_ip))
+        return False
 
     def _resolve_authenticated_sender_peers(self) -> list[PeerNodeInfo] | None:
         """Resolve candidate sender peers from active transport context, or None if in-process."""
@@ -2022,6 +2242,21 @@ class LocalNodeRuntime:
                 "Node is not RUNNING and cannot process incoming activation frames."
             )
 
+        if not self._is_authorized_activation_origin(
+            frame.origin_ip,
+            frame.origin_port,
+            origin_peer_id=frame.origin_peer_id,
+        ):
+            self._sync_lan_peers_from_zeroconf_cache()
+            if not self._is_authorized_activation_origin(
+                frame.origin_ip,
+                frame.origin_port,
+                origin_peer_id=frame.origin_peer_id,
+            ) and (
+                self._get_authenticated_peer_id() is not None
+                or self.network_status == NetworkStatus.ONLINE
+            ):
+                await self._refresh_peers_on_demand_for_auth()
         if not self._is_authorized_activation_origin(
             frame.origin_ip,
             frame.origin_port,
@@ -2277,6 +2512,21 @@ class LocalNodeRuntime:
             frame.requester_port,
             requester_peer_id=frame.requester_peer_id,
         ):
+            self._sync_lan_peers_from_zeroconf_cache()
+            if not self._is_authorized_peer_endpoint(
+                frame.requester_ip,
+                frame.requester_port,
+                requester_peer_id=frame.requester_peer_id,
+            ) and (
+                self._get_authenticated_peer_id() is not None
+                or self.network_status == NetworkStatus.ONLINE
+            ):
+                await self._refresh_peers_on_demand_for_auth()
+        if not self._is_authorized_peer_endpoint(
+            frame.requester_ip,
+            frame.requester_port,
+            requester_peer_id=frame.requester_peer_id,
+        ):
             logger.warning(
                 "Rejecting incoming proxied inference request from unauthorized peer %s:%d (peer=%s).",
                 frame.requester_ip,
@@ -2500,10 +2750,11 @@ class LocalNodeRuntime:
                 "Proxied inference task failed for request %s: %s",
                 frame.request_id,
                 exc,
+                exc_info=True,
             )
             await _send_error_back(
                 status.HTTP_500_INTERNAL_SERVER_ERROR,
-                str(exc),
+                _format_diagnostic_runtime_error(exc),
             )
         finally:
             proxy_stop_event.set()
@@ -5471,6 +5722,7 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
         runtime._active_start_request = request.model_copy(update={"room_key": None})
         runtime._active_max_layers_can_hold = max_layers_can_hold
         runtime._last_heartbeat_at = last_announce_monotonic if cloud_online else 0.0
+        runtime._last_ondemand_peer_refresh_at = 0.0
         runtime.state = NodeState.RUNNING
 
         if cloud_online and (time.monotonic() - last_announce_monotonic) >= 15.0:
@@ -5940,7 +6192,7 @@ async def openai_chat_completions(
                 error_chunk = json.dumps(
                     {
                         "error": {
-                            "message": str(exc),
+                            "message": _format_diagnostic_runtime_error(exc),
                             "type": "server_error",
                             "param": None,
                             "code": "pipeline_stream_error",
@@ -6097,7 +6349,7 @@ async def openai_chat_completions(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={
                 "error": {
-                    "message": str(exc) or exc.__class__.__name__,
+                    "message": _format_diagnostic_runtime_error(exc),
                     "type": "server_error",
                     "param": None,
                     "code": "pipeline_stream_error",
@@ -6440,50 +6692,79 @@ async def openai_images_generations(
         )
 
     width, height = _parse_dimensions_spec(request.size, 512, 512)
-    if not runtime.model_runner.is_head_node:
-        artifacts = await _collect_proxied_media_artifacts(
-            prompt=request.prompt,
-            media_params={
-                "media_kind": "image",
-                "n": request.n,
-                "width": width,
-                "height": height,
-                "negative_prompt": request.negative_prompt,
-                "steps": request.steps,
-                "guidance_scale": request.guidance_scale,
+    try:
+        if not runtime.model_runner.is_head_node:
+            artifacts = await _collect_proxied_media_artifacts(
+                prompt=request.prompt,
+                media_params={
+                    "media_kind": "image",
+                    "n": request.n,
+                    "width": width,
+                    "height": height,
+                    "negative_prompt": request.negative_prompt,
+                    "steps": request.steps,
+                    "guidance_scale": request.guidance_scale,
+                },
+            )
+            items: list[dict[str, Any]] = []
+            for meta, b64_str, raw_bytes in artifacts:
+                if request.response_format == "b64_json":
+                    items.append({"b64_json": b64_str})
+                else:
+                    local_filename = _save_proxied_media_file(
+                        raw_bytes,
+                        str(meta.get("mime_type") or "image/png"),
+                        default_ext=".png",
+                    )
+                    items.append({"url": f"{runtime.api_base_url}/media/{local_filename}"})
+            return {"created": int(time.time()), "data": items}
+
+        items = []
+        for _ in range(request.n):
+            async with runtime.get_compute_lock():
+                artifact = await asyncio.to_thread(
+                    runtime.model_runner.generate_media,
+                    prompt=request.prompt,
+                    negative_prompt=request.negative_prompt,
+                    width=width,
+                    height=height,
+                    num_inference_steps=request.steps,
+                    guidance_scale=request.guidance_scale,
+                )
+            if request.response_format == "b64_json":
+                b64 = base64.b64encode(artifact.file_path.read_bytes()).decode("ascii")
+                items.append({"b64_json": b64})
+            else:
+                items.append({"url": f"{runtime.api_base_url}/media/{artifact.filename}"})
+        return {"created": int(time.time()), "data": items}
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        logger.warning("Image generation rejected invalid input: %s", exc)
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "image_generation_invalid_request",
+                }
             },
         )
-        items: list[dict[str, Any]] = []
-        for meta, b64_str, raw_bytes in artifacts:
-            if request.response_format == "b64_json":
-                items.append({"b64_json": b64_str})
-            else:
-                local_filename = _save_proxied_media_file(
-                    raw_bytes,
-                    str(meta.get("mime_type") or "image/png"),
-                    default_ext=".png",
-                )
-                items.append({"url": f"{runtime.api_base_url}/media/{local_filename}"})
-        return {"created": int(time.time()), "data": items}
-
-    items = []
-    for _ in range(request.n):
-        async with runtime.get_compute_lock():
-            artifact = await asyncio.to_thread(
-                runtime.model_runner.generate_media,
-                prompt=request.prompt,
-                negative_prompt=request.negative_prompt,
-                width=width,
-                height=height,
-                num_inference_steps=request.steps,
-                guidance_scale=request.guidance_scale,
-            )
-        if request.response_format == "b64_json":
-            b64 = base64.b64encode(artifact.file_path.read_bytes()).decode("ascii")
-            items.append({"b64_json": b64})
-        else:
-            items.append({"url": f"{runtime.api_base_url}/media/{artifact.filename}"})
-    return {"created": int(time.time()), "data": items}
+    except Exception as exc:
+        logger.error("Image generation failed unexpectedly: %s", exc, exc_info=True)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "error": {
+                    "message": _format_diagnostic_runtime_error(exc),
+                    "type": "server_error",
+                    "param": None,
+                    "code": "image_generation_error",
+                }
+            },
+        )
 
 
 @app.post("/v1/videos/generations", response_model=None)
@@ -6515,77 +6796,106 @@ async def openai_videos_generations(
         )
 
     width, height = _parse_dimensions_spec(request.size, 480, 320)
-    if not runtime.model_runner.is_head_node:
-        msgs: list[dict[str, Any]] | None = None
-        if request.image_url:
-            msgs = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": request.prompt},
-                        {"type": "image_url", "image_url": {"url": request.image_url}},
-                    ],
-                }
-            ]
-        artifacts = await _collect_proxied_media_artifacts(
-            prompt=request.prompt,
-            messages=msgs,
-            media_params={
-                "media_kind": "video",
-                "n": 1,
-                "width": width,
-                "height": height,
-                "negative_prompt": request.negative_prompt,
-                "steps": request.steps,
-                "guidance_scale": request.guidance_scale,
-                "num_frames": request.num_frames,
-            },
-        )
-        meta, _b64_str, raw_bytes = artifacts[0]
-        mime_type = str(meta.get("mime_type") or "video/mp4")
-        local_filename = _save_proxied_media_file(
-            raw_bytes,
-            mime_type,
-            default_ext=".mp4",
-        )
+    try:
+        if not runtime.model_runner.is_head_node:
+            msgs: list[dict[str, Any]] | None = None
+            if request.image_url:
+                msgs = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": request.prompt},
+                            {"type": "image_url", "image_url": {"url": request.image_url}},
+                        ],
+                    }
+                ]
+            artifacts = await _collect_proxied_media_artifacts(
+                prompt=request.prompt,
+                messages=msgs,
+                media_params={
+                    "media_kind": "video",
+                    "n": 1,
+                    "width": width,
+                    "height": height,
+                    "negative_prompt": request.negative_prompt,
+                    "steps": request.steps,
+                    "guidance_scale": request.guidance_scale,
+                    "num_frames": request.num_frames,
+                },
+            )
+            meta, _b64_str, raw_bytes = artifacts[0]
+            mime_type = str(meta.get("mime_type") or "video/mp4")
+            local_filename = _save_proxied_media_file(
+                raw_bytes,
+                mime_type,
+                default_ext=".mp4",
+            )
+            return {
+                "created": int(time.time()),
+                "data": [
+                    {
+                        "url": f"{runtime.api_base_url}/media/{local_filename}",
+                        "mime_type": mime_type,
+                        "width": int(meta.get("width") or width),
+                        "height": int(meta.get("height") or height),
+                        "num_frames": int(meta.get("num_frames") or (request.num_frames or 1)),
+                    }
+                ],
+            }
+
+        ref_imgs = [request.image_url] if request.image_url else None
+        async with runtime.get_compute_lock():
+            artifact = await asyncio.to_thread(
+                runtime.model_runner.generate_media,
+                prompt=request.prompt,
+                negative_prompt=request.negative_prompt,
+                input_image_urls=ref_imgs,
+                width=width,
+                height=height,
+                num_inference_steps=request.steps,
+                num_frames=request.num_frames,
+                guidance_scale=request.guidance_scale,
+            )
         return {
             "created": int(time.time()),
             "data": [
                 {
-                    "url": f"{runtime.api_base_url}/media/{local_filename}",
-                    "mime_type": mime_type,
-                    "width": int(meta.get("width") or width),
-                    "height": int(meta.get("height") or height),
-                    "num_frames": int(meta.get("num_frames") or (request.num_frames or 1)),
+                    "url": f"{runtime.api_base_url}/media/{artifact.filename}",
+                    "mime_type": artifact.mime_type,
+                    "width": artifact.width,
+                    "height": artifact.height,
+                    "num_frames": artifact.num_frames,
                 }
             ],
         }
-
-    ref_imgs = [request.image_url] if request.image_url else None
-    async with runtime.get_compute_lock():
-        artifact = await asyncio.to_thread(
-            runtime.model_runner.generate_media,
-            prompt=request.prompt,
-            negative_prompt=request.negative_prompt,
-            input_image_urls=ref_imgs,
-            width=width,
-            height=height,
-            num_inference_steps=request.steps,
-            num_frames=request.num_frames,
-            guidance_scale=request.guidance_scale,
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        logger.warning("Video generation rejected invalid input: %s", exc)
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "error": {
+                    "message": str(exc),
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "video_generation_invalid_request",
+                }
+            },
         )
-    return {
-        "created": int(time.time()),
-        "data": [
-            {
-                "url": f"{runtime.api_base_url}/media/{artifact.filename}",
-                "mime_type": artifact.mime_type,
-                "width": artifact.width,
-                "height": artifact.height,
-                "num_frames": artifact.num_frames,
-            }
-        ],
-    }
+    except Exception as exc:
+        logger.error("Video generation failed unexpectedly: %s", exc, exc_info=True)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={
+                "error": {
+                    "message": _format_diagnostic_runtime_error(exc),
+                    "type": "server_error",
+                    "param": None,
+                    "code": "video_generation_error",
+                }
+            },
+        )
 
 
 @app.post("/generate", response_model=None)
