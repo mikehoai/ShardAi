@@ -24,6 +24,8 @@ import math
 import multiprocessing
 import os
 os.environ.setdefault("PYTORCH_JIT", "0")
+from models.torch_compat import install_torch_numpy_ufuncs_compat_hook
+install_torch_numpy_ufuncs_compat_hook()
 from pathlib import Path
 import re
 import secrets

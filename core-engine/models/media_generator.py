@@ -33,7 +33,10 @@ import numpy as np
 import torch  # type: ignore[import-not-found]
 
 from models.downloader import get_shardai_home, is_offline_mode
+from models.torch_compat import install_torch_numpy_ufuncs_compat_hook
 from models.vision_projector import decode_safe_image_data_url
+
+install_torch_numpy_ufuncs_compat_hook()
 
 logger = logging.getLogger("shardai.models.media_generator")
 

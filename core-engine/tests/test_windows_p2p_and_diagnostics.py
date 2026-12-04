@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.abc
+import importlib.machinery
 import json
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import socket
 import struct
+import sys
+import types
 from typing import Any
 from unittest.mock import AsyncMock
 import uuid
@@ -20,6 +24,13 @@ from main import (
     _configure_file_logging,
     _format_diagnostic_runtime_error,
     _scan_all_lan_beacons,
+)
+from models.torch_compat import (
+    TARGET_MODULE_NAME,
+    _TorchNumpyUfuncsCompatFinder,
+    _TorchNumpyUfuncsCompatLoader,
+    install_torch_numpy_ufuncs_compat_hook,
+    patch_torch_numpy_ufuncs_source,
 )
 from p2p.discovery import ZeroconfLanDiscovery, _select_best_peer_ipv4
 import p2p.mdns_discovery as mdns_discovery_module
@@ -417,3 +428,139 @@ def test_diagnostic_error_formatting_and_file_logging(tmp_path: Path) -> None:
     for h in matching_handlers:
         root_logger.removeHandler(h)
         h.close()
+
+
+def test_patch_torch_numpy_ufuncs_source_rewrites_standard_and_mismatched_loops() -> None:
+    """Both exact `for name in ...: vars()[name]` and mismatched `_name`/`name` loops rewrite safely."""
+    sample_source = (
+        "for name in _binary:\n"
+        "    ufunc = getattr(_binary_ufuncs_impl, name)\n"
+        "    vars()[name] = deco_binary_ufunc(ufunc)\n"
+        "\n"
+        "for _name in _unary:\r\n"
+        "    ufunc = getattr(_unary_ufuncs_impl, name)\r\n"
+        "    vars()[name] = deco_unary_ufunc(ufunc)\r\n"
+    )
+    patched = patch_torch_numpy_ufuncs_source(sample_source)
+    assert "vars()" not in patched
+    assert "for _ufunc_name in _binary:" in patched
+    assert "globals()[_ufunc_name] = deco_binary_ufunc(ufunc)" in patched
+    assert "for _ufunc_name in _unary:" in patched
+    assert "globals()[_ufunc_name] = deco_unary_ufunc(ufunc)" in patched
+
+
+def test_torch_compat_loader_passthrough_when_orig_succeeds() -> None:
+    """When `orig_loader.exec_module` succeeds, the wrapper introduces zero side effects."""
+
+    class _OkLoader(importlib.abc.Loader):
+        def __init__(self) -> None:
+            self.called = False
+
+        def exec_module(self, module: types.ModuleType) -> None:
+            self.called = True
+            module.sentinel_ok = True  # type: ignore[attr-defined]
+
+    orig = _OkLoader()
+    wrapper = _TorchNumpyUfuncsCompatLoader(orig)
+    mod = types.ModuleType(TARGET_MODULE_NAME)
+    wrapper.exec_module(mod)
+    assert orig.called is True
+    assert mod.sentinel_ok is True  # type: ignore[attr-defined]
+
+
+def test_torch_compat_loader_recovers_via_patched_source_strategy_a() -> None:
+    """Strategy A re-executes patched `.py` source when frozen `exec_module` raises NameError."""
+    raw_source = """
+class _BinaryImpl:
+    add = staticmethod(lambda x, y: ("bin", x, y))
+
+class _UnaryImpl:
+    sin = staticmethod(lambda x: ("un", x))
+_UnaryImpl.sin.__name__ = "sin"
+
+_binary_ufuncs_impl = _BinaryImpl()
+_unary_ufuncs_impl = _UnaryImpl()
+_binary = ["add"]
+_unary = ["sin"]
+deco_binary_ufunc = lambda fn: fn
+deco_unary_ufunc = lambda fn: fn
+
+for name in _binary:
+    ufunc = getattr(_binary_ufuncs_impl, name)
+    vars()[name] = deco_binary_ufunc(ufunc)
+
+for name in _unary:
+    ufunc = getattr(_unary_ufuncs_impl, name)
+    vars()[name] = deco_unary_ufunc(ufunc)
+
+__all__ = _binary + _unary
+"""
+
+    class _BrokenSourceLoader(importlib.abc.Loader):
+        def get_source(self, _fullname: str) -> str:
+            return raw_source
+
+        def exec_module(self, module: types.ModuleType) -> None:
+            module._binary = ["add"]  # type: ignore[attr-defined]
+            raise NameError("name 'name' is not defined")
+
+    mod = types.ModuleType(TARGET_MODULE_NAME)
+    mod.__file__ = "torch/_numpy/_ufuncs.py"
+    _TorchNumpyUfuncsCompatLoader(_BrokenSourceLoader()).exec_module(mod)
+    assert mod.add(2, 3) == ("bin", 2, 3)  # type: ignore[attr-defined]
+    assert mod.sin(9) == ("un", 9)  # type: ignore[attr-defined]
+    assert set(mod.__all__) == {"add", "sin"}  # type: ignore[attr-defined]
+
+
+def test_torch_compat_loader_recovers_in_memory_without_source_strategy_b() -> None:
+    """Strategy B completes binary & unary ufuncs + `modf` + `__all__` when `.py` source is absent."""
+
+    class _BrokenBytecodeOnlyLoader(importlib.abc.Loader):
+        def get_source(self, _fullname: str) -> None:
+            return None
+
+        def exec_module(self, module: types.ModuleType) -> None:
+            import torch._numpy._binary_ufuncs_impl as b_impl
+            import torch._numpy._normalizations as norm_mod
+            import torch._numpy._unary_ufuncs_impl as u_impl
+            import torch._numpy._util as util_mod
+
+            module._binary_ufuncs_impl = b_impl  # type: ignore[attr-defined]
+            module._unary_ufuncs_impl = u_impl  # type: ignore[attr-defined]
+            module._util = util_mod  # type: ignore[attr-defined]
+            module.normalizer = norm_mod.normalizer  # type: ignore[attr-defined]
+            module._ufunc_postprocess = lambda r, _out, _c: r  # type: ignore[attr-defined]
+            module.deco_binary_ufunc = lambda fn: (lambda x, y: fn(x, y))  # type: ignore[attr-defined]
+            module.divmod = lambda x, y: (x // y, x % y)  # type: ignore[attr-defined]
+            module._binary = ["add"]  # type: ignore[attr-defined]
+            raise NameError("name 'name' is not defined")
+
+    mod = types.ModuleType(TARGET_MODULE_NAME)
+    _TorchNumpyUfuncsCompatLoader(_BrokenBytecodeOnlyLoader()).exec_module(mod)
+    assert callable(getattr(mod, "add", None))
+    assert callable(getattr(mod, "sin", None))
+    assert mod.modf(7) == (0, 7)  # type: ignore[attr-defined]
+    assert "add" in mod.__all__  # type: ignore[attr-defined]
+    assert "sin" in mod.__all__  # type: ignore[attr-defined]
+    assert "modf" in mod.__all__  # type: ignore[attr-defined]
+    # Calling the fallback unary ufunc with a Python scalar exercises `@normalizer`
+    import torch
+
+    res = mod.sin(0.0)  # type: ignore[attr-defined]
+    assert float(res.tensor if hasattr(res, "tensor") else res) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_install_torch_numpy_ufuncs_compat_hook_is_idempotent_at_index_zero() -> None:
+    """`install_torch_numpy_ufuncs_compat_hook` registers one finder at `sys.meta_path[0]`."""
+    original = list(sys.meta_path)
+    try:
+        sys.meta_path[:] = [
+            f for f in sys.meta_path if not isinstance(f, _TorchNumpyUfuncsCompatFinder)
+        ]
+        assert install_torch_numpy_ufuncs_compat_hook() is True
+        assert isinstance(sys.meta_path[0], _TorchNumpyUfuncsCompatFinder)
+        assert install_torch_numpy_ufuncs_compat_hook() is False
+        assert sum(isinstance(f, _TorchNumpyUfuncsCompatFinder) for f in sys.meta_path) == 1
+        assert sys.meta_path[0].find_spec("some.unrelated.module") is None
+    finally:
+        sys.meta_path[:] = original
