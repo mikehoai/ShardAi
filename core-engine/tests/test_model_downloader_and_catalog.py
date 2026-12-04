@@ -1543,6 +1543,34 @@ def test_featured_unsloth_models_in_default_catalog_and_endpoint_fallback(
     assert all(str(m["repo_id"]).startswith("unsloth/") for m in DEFAULT_CATALOG_MODELS)
     assert DEFAULT_CATALOG_MODELS[0]["id"] == "deepseek-r1-distill-llama-8b"
     assert DEFAULT_CATALOG_MODELS[0]["estimated_ram_gb"] == 4.6
+    assert [str(m["id"]) for m in DEFAULT_CATALOG_MODELS] == [
+        "deepseek-r1-distill-llama-8b",
+        "llama-3.1-8b",
+        "nemotron-nano-8b",
+        "deepseek-r1-14b",
+        "nemotron-3.5-lightning-30b-a3b",
+        "deepseek-v4-flash-0731",
+        "deepseek-v4-pro-0813",
+        "qwen-3.8-2.4t-a95b",
+        "qwen-2.5-coder-0.5b",
+        "qwen-2.5-coder-7b",
+        "qwen-2.5-coder-32b",
+        "gemma-3-4b-vision",
+        "qwen2.5-vl-7b",
+        "qwen3-vl-8b",
+        "qwen-3.5-9b",
+        "glm-4.6v-flash",
+        "gemma-3-12b-vision",
+        "muse-glimmer-30b",
+        "qwen-3.8-27b",
+        "minimax-h3",
+        "deepseek-v4.1-flash",
+        "flux-2-klein-4b",
+        "flux-1-schnell",
+        "wan-2.2-ti2v-5b",
+        "ltx-2.3-22b",
+    ]
+    assert all(str(m["id"]) != "qwen-image-2.1" for m in DEFAULT_CATALOG_MODELS)
 
     expected_samples = [
         (
@@ -1651,6 +1679,16 @@ def test_featured_unsloth_models_in_default_catalog_and_endpoint_fallback(
             "category": "llm",
         },
         {
+            "id": "qwen-image-2.1",
+            "name": "Qwen Image 2.1",
+            "repo_id": "unsloth/Qwen-Image-2.1-GGUF",
+            "filename": "qwen-image-2.1-Q4_K_M.gguf",
+            "estimated_ram_gb": 4.2,
+            "enabled": True,
+            "task": "multimodal",
+            "category": "vision",
+        },
+        {
             "id": "flux-1-schnell",
             "name": "FLUX.1 Schnell",
             "repo_id": "city96/FLUX.1-schnell-gguf",
@@ -1698,6 +1736,7 @@ def test_featured_unsloth_models_in_default_catalog_and_endpoint_fallback(
     upgraded = sanitize_catalog_entries(legacy_entries)
     upgraded_by_id = {m["id"]: m for m in upgraded}
     assert "minimax-01" not in upgraded_by_id
+    assert "qwen-image-2.1" not in upgraded_by_id
     assert upgraded_by_id["flux-1-schnell"]["repo_id"] == "unsloth/FLUX.1-schnell-GGUF"
     assert upgraded_by_id["flux-1-schnell"]["estimated_ram_gb"] == 6.9
     assert upgraded_by_id["qwen2.5-vl-7b"]["repo_id"] == "unsloth/Qwen2.5-VL-7B-Instruct-GGUF"

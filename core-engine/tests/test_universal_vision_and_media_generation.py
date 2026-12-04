@@ -613,3 +613,205 @@ async def test_sse_media_stream_breaks_immediately_on_is_eos_and_mps_skips_cpu_o
         assert '"finish_reason": "stop"' in res.text or '"finish_reason":"stop"' in res.text
         assert "data: [DONE]" in res.text
         assert anext_calls == 1
+
+
+def test_gguf_family_path_not_overridden_and_qwen_image_21_processor_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Folder names must not override GGUF headers, and Qwen-Image-2.1 uses PIL fallback without torchvision."""
+    import diffusers  # type: ignore[import-not-found]
+    import gguf  # type: ignore[import-not-found]
+    import numpy as np
+    import models.media_generator as media_gen_mod
+
+    # 1. `qwen_image` GGUF inside a directory containing `flux2` in its path stays `qwen_image`
+    qwen_dir = tmp_path / "flux2_test"
+    qwen_dir.mkdir(parents=True, exist_ok=True)
+    qwen_gguf = qwen_dir / "qwen-image-Q4_K_M.gguf"
+    wq = gguf.GGUFWriter(str(qwen_gguf), arch="qwen_image")
+    wq.add_name("qwen-image")
+    wq.add_tensor("transformer_blocks.0.img_mlp.net.0.proj.weight", np.zeros((4, 4), dtype=np.float32))
+    wq.write_header_to_file()
+    wq.write_kv_data_to_file()
+    wq.write_tensors_to_file()
+    wq.close()
+
+    qwen_calls: list[dict[str, Any]] = []
+
+    class _FakeQwenTransformer:
+        @classmethod
+        def from_single_file(cls, path: str, **kwargs: Any) -> str:
+            qwen_calls.append({"transformer": path, **kwargs})
+            return "qwen_transformer"
+
+    class _FakeQwenPipeline:
+        @classmethod
+        def from_pretrained(cls, repo: str, **kwargs: Any) -> Any:
+            qwen_calls.append({"pipeline_repo": repo, **kwargs})
+            return cls()
+
+        def to(self, _dev: str) -> "_FakeQwenPipeline":
+            return self
+
+    class _FailFlux2Transformer:
+        @classmethod
+        def from_single_file(cls, *_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("qwen_image GGUF must not be misrouted to Flux2!")
+
+    monkeypatch.setattr(diffusers, "QwenImageTransformer2DModel", _FakeQwenTransformer)
+    monkeypatch.setattr(diffusers, "QwenImagePipeline", _FakeQwenPipeline)
+    monkeypatch.setattr(diffusers, "Flux2Transformer2DModel", _FailFlux2Transformer)
+
+    gen = media_gen_mod.UniversalMediaGenerator(
+        model_id=str(qwen_gguf),
+        model_path=qwen_gguf,
+        media_kind="image",
+        media_dir=tmp_path / "out_qwen",
+    )
+    gen._load_gguf_pipeline(qwen_gguf, has_input_image=False)
+    assert gen._loaded_family == "qwen_image"
+    assert gen._loaded_companion_repo == "Qwen/Qwen-Image"
+    assert qwen_calls[1]["pipeline_repo"] == "Qwen/Qwen-Image"
+
+    # 2. `qwen_image_21` GGUF dispatches to `QwenImage21Pipeline` + injects PIL processor when torchvision is missing
+    q21_gguf = tmp_path / "qwen-image-2.1-Q4_K_M.gguf"
+    w21 = gguf.GGUFWriter(str(q21_gguf), arch="qwen_image")
+    w21.add_name("qwen-image-2.1")
+    w21.add_tensor("transformer_blocks.0.txt_in.text_norm.weight", np.zeros((4,), dtype=np.float32))
+    w21.write_header_to_file()
+    w21.write_kv_data_to_file()
+    w21.write_tensors_to_file()
+    w21.close()
+
+    q21_calls: list[dict[str, Any]] = []
+
+    class _FakeQwen21Transformer:
+        @classmethod
+        def from_single_file(cls, path: str, **kwargs: Any) -> str:
+            q21_calls.append({"transformer": path, **kwargs})
+            return "q21_transformer"
+
+    class _FakeQwen21Pipeline:
+        @classmethod
+        def from_pretrained(cls, repo: str, **kwargs: Any) -> Any:
+            q21_calls.append({"pipeline_repo": repo, **kwargs})
+            return cls()
+
+        def to(self, _dev: str) -> "_FakeQwen21Pipeline":
+            return self
+
+    monkeypatch.setattr(media_gen_mod, "_is_torchvision_available", lambda: False)
+    monkeypatch.setattr(
+        media_gen_mod,
+        "_build_qwen3vl_image_only_processor",
+        lambda repo, subfolder="processor": f"pil_qwen3vl:{repo}:{subfolder}",
+    )
+    monkeypatch.setattr(diffusers, "QwenImage21Transformer2DModel", _FakeQwen21Transformer)
+    monkeypatch.setattr(diffusers, "QwenImage21Pipeline", _FakeQwen21Pipeline)
+
+    gen21 = media_gen_mod.UniversalMediaGenerator(
+        model_id="Qwen/Qwen-Image-2.1",
+        model_path=q21_gguf,
+        media_kind="image",
+        media_dir=tmp_path / "out_q21",
+    )
+    gen21._load_gguf_pipeline(q21_gguf, has_input_image=False)
+    assert gen21._loaded_family == "qwen_image_21"
+    assert gen21._loaded_companion_repo == "Qwen/Qwen-Image-2.1"
+    assert q21_calls[1]["pipeline_repo"] == "Qwen/Qwen-Image-2.1"
+    assert q21_calls[1]["processor"] == "pil_qwen3vl:Qwen/Qwen-Image-2.1:processor"
+
+
+@pytest.mark.asyncio
+async def test_pytorch_jit_disabled_solo_media_allocation_and_structured_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify PYTORCH_JIT=0, Solo media readiness at 4 GB RAM, and JSON 500 error formatting."""
+    import gguf  # type: ignore[import-not-found]
+    import numpy as np
+    import main as main_mod
+    from shard_engine.memory_manager import LayerAllocationPlan
+
+    assert os.environ.get("PYTORCH_JIT") == "0"
+
+    flux_dir = tmp_path / "local_flux"
+    flux_dir.mkdir(parents=True, exist_ok=True)
+    flux_gguf = flux_dir / "flux1-schnell-Q4_K_M.gguf"
+    wf = gguf.GGUFWriter(str(flux_gguf), arch="flux")
+    wf.add_name("flux1-schnell")
+    wf.add_tensor("double_blocks.0.img_attn.proj.weight", np.zeros((4, 4), dtype=np.float32))
+    wf.write_header_to_file()
+    wf.write_kv_data_to_file()
+    wf.write_tensors_to_file()
+    wf.close()
+
+    monkeypatch.setenv("SHARDAI_ALLOWED_MODEL_DIRS", str(flux_dir))
+    monkeypatch.setattr(
+        main_mod,
+        "calculate_max_layers",
+        lambda **_kwargs: LayerAllocationPlan(
+            model_id=str(flux_gguf),
+            total_layers=32,
+            n_layers=14,
+            shard_layer_start=0,
+            shard_layer_end=13,
+            model_size_gb=7.0,
+            per_layer_mb=220.0,
+            estimated_ram_mb=3080,
+        ),
+    )
+
+    async def _no_lan_beacons(**_kwargs: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(main_mod, "_scan_all_lan_beacons", _no_lan_beacons)
+
+    orig_downloader = runtime.model_downloader
+    runtime.model_downloader = ModelDownloader(
+        cache_dir=tmp_path / "dl_cache",
+        models_dir=tmp_path / "dl_models",
+        catalog_cache_path=tmp_path / "dl_cat.json",
+    )
+    try:
+        res = client.post(
+            "/start-node",
+            json={
+                "node_id": "solo-flux-4gb",
+                "model_id": str(flux_gguf),
+                "source_type": "local_file",
+                "network_mode": "lan",
+                "room_id": "solo-flux-room",
+                "ram_gb": 4,
+                "total_layers": 32,
+            },
+        )
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["is_swarm_ready"] is True
+        assert body["shard_layer_start"] == 0
+        assert body["shard_layer_end"] == 31
+        session_tok = body["session_token"]
+
+        assert runtime.model_runner is not None
+        monkeypatch.setattr(
+            runtime.model_runner,
+            "generate_media",
+            lambda **_kwargs: (_ for _ in ()).throw(ImportError("simulated missing backend")),
+        )
+        err_res = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {session_tok}"},
+            json={
+                "model": str(flux_gguf),
+                "messages": [{"role": "user", "content": "A mountain sunrise"}],
+                "stream": False,
+            },
+        )
+        assert err_res.status_code == 500
+        err_body = err_res.json()
+        assert err_body["error"]["message"] == "simulated missing backend"
+        assert err_body["error"]["type"] == "server_error"
+        assert err_body["error"]["code"] == "pipeline_stream_error"
+    finally:
+        client.post("/stop-node")
+        runtime.model_downloader = orig_downloader

@@ -12,6 +12,7 @@ import {
   orderRoomsForSession,
 } from "../components/Dashboard";
 import { ChatWindow } from "../components/ChatWindow";
+import { groupCatalogModelsByFunction } from "../components/ModelSelector";
 import { extractDocumentText } from "../utils/documentExtractor";
 import {
   extractApiErrorDetail,
@@ -4027,9 +4028,21 @@ describe("ShardAi Gateway & Network Rooms Lobby UI", () => {
     await waitFor(() => {
       const selectEl = screen.getByTestId("catalog-model-select") as HTMLSelectElement;
       expect(selectEl.options.length).toBe(typedCatalog.length);
-      expect(selectEl.options[1].value).toBe("flux-schnell");
-      expect(selectEl.options[2].value).toBe("wan-2.1");
-      expect(selectEl.options[3].value).toBe("qwen-vl");
+      expect(Array.from(selectEl.options).map((o) => o.value)).toEqual([
+        "legacy-model",
+        "llama-3.1-8b",
+        "qwen-vl",
+        "flux-schnell",
+        "wan-2.1",
+      ]);
+      expect(
+        Array.from(selectEl.querySelectorAll("optgroup")).map((g) => g.getAttribute("label"))
+      ).toEqual([
+        "Text & Chat",
+        "Vision & Multimodal",
+        "Text to Image",
+        "Text to Video",
+      ]);
     });
   });
 
@@ -5296,5 +5309,113 @@ describe("ShardAi Gateway & Network Rooms Lobby UI", () => {
     const modalHint = await screen.findByTestId("modal-ram-requirement-hint");
     expect(modalHint.textContent).toContain("Solo Stable: 7 GB");
     expect(modalHint.textContent).toContain("2-Node Room: 7.5 GB");
+  });
+
+  it("groups catalog models into functional optgroups (Text & Chat, Coding, Vision & Multimodal, Text to Image, Text to Video)", async () => {
+    const sampleModels: CatalogModelItem[] = [
+      {
+        id: "flux-2-klein-4b",
+        name: "FLUX.2 Klein 4B (Fast Image)",
+        repo_id: "unsloth/FLUX.2-klein-4B-GGUF",
+        estimated_ram_gb: 2.4,
+        task: "image",
+        category: "image-generation",
+        enabled: true,
+      },
+      {
+        id: "qwen-2.5-coder-7b",
+        name: "Qwen 2.5 Coder 7B",
+        repo_id: "unsloth/Qwen2.5-Coder-7B-Instruct-GGUF",
+        estimated_ram_gb: 4.4,
+        task: "text",
+        category: "coding",
+        enabled: true,
+      },
+      {
+        id: "wan-2.2-ti2v-5b",
+        name: "Wan 2.2 TI2V 5B",
+        repo_id: "unsloth/Wan2.2-TI2V-5B-GGUF",
+        estimated_ram_gb: 3.2,
+        task: "video",
+        category: "video-generation",
+        enabled: true,
+      },
+      {
+        id: "qwen3-vl-8b",
+        name: "Qwen3-VL 8B Instruct",
+        repo_id: "unsloth/Qwen3-VL-8B-Instruct-GGUF",
+        modality: "vision",
+        estimated_ram_gb: 4.7,
+        task: "multimodal",
+        category: "vision",
+        enabled: true,
+      },
+      {
+        id: "deepseek-r1-distill-llama-8b",
+        name: "DeepSeek-R1 Distill Llama 8B",
+        repo_id: "unsloth/DeepSeek-R1-Distill-Llama-8B-GGUF",
+        estimated_ram_gb: 4.6,
+        task: "text",
+        category: "llm",
+        enabled: true,
+      },
+    ];
+
+    const grouped = groupCatalogModelsByFunction(sampleModels);
+    expect(grouped.map((g) => g.label)).toEqual([
+      "Text & Chat",
+      "Coding",
+      "Vision & Multimodal",
+      "Text to Image",
+      "Text to Video",
+    ]);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes("/models/catalog")) {
+        return new Response(
+          JSON.stringify({ count: sampleModels.length, source: "cloud", models: sampleModels }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/available-rooms")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/network-status")) {
+        return new Response(
+          JSON.stringify({
+            network_status: "online",
+            tracker_reachable: true,
+            tracker_url: "https://network.shardai.online",
+            lan_peers_count: 0,
+            zeroconf_available: false,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/system/memory")) {
+        return new Response(
+          JSON.stringify({ total_ram_gb: 16, available_ram_gb: 12, max_shareable_ram_gb: 11 }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ state: "STOPPED", peers: [] }), { status: 200 });
+    });
+
+    render(<Dashboard />);
+    await waitFor(() => {
+      const selectEl = screen.getByTestId("catalog-model-select");
+      expect(selectEl.querySelectorAll("optgroup").length).toBe(5);
+    });
+    const optgroupLabels = Array.from(
+      screen.getByTestId("catalog-model-select").querySelectorAll("optgroup")
+    ).map((el) => el.getAttribute("label"));
+    expect(optgroupLabels).toEqual([
+      "Text & Chat",
+      "Coding",
+      "Vision & Multimodal",
+      "Text to Image",
+      "Text to Video",
+    ]);
   });
 });

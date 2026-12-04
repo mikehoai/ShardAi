@@ -375,6 +375,97 @@ fn spawn_and_register_child(
     Ok(format!("Spawned Python core ({launch_label}, PID {pid})."))
 }
 
+/// Resolves the current OS user's home directory using standard environment variables.
+fn resolve_user_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(profile));
+    }
+    match (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH")) {
+        (Some(drive), Some(path)) if !drive.is_empty() && !path.is_empty() => {
+            let mut combined = PathBuf::from(drive);
+            combined.push(path);
+            Some(combined)
+        }
+        _ => None,
+    }
+}
+
+/// Builds the `SHARDAI_ALLOWED_MODEL_DIRS` path list so users can pick `.gguf` files from their
+/// home folders (`~/Downloads`, `~/Documents`, Desktop) and mounted external drives via the Tauri dialog.
+fn build_allowed_model_dirs_with(
+    existing_env: Option<&std::ffi::OsStr>,
+    home_dir: Option<PathBuf>,
+    extra_roots: &[PathBuf],
+) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if !candidate.as_os_str().is_empty() && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    };
+
+    if let Some(raw) = existing_env {
+        for entry in std::env::split_paths(raw) {
+            push_unique(entry);
+        }
+    }
+    if let Some(home) = home_dir {
+        push_unique(home);
+    }
+    for root in extra_roots {
+        if root.exists() {
+            push_unique(root.clone());
+        }
+    }
+
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+/// Collects platform-appropriate user & external-volume roots for `SHARDAI_ALLOWED_MODEL_DIRS`.
+fn default_platform_extra_model_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "macos")]
+    {
+        roots.push(PathBuf::from("/Volumes"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        roots.push(PathBuf::from("/mnt"));
+        roots.push(PathBuf::from("/media"));
+        roots.push(PathBuf::from("/run/media"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let system_drive = std::env::var("SystemDrive")
+            .unwrap_or_else(|_| "C:".to_string())
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or('C');
+        for letter in b'D'..=b'Z' {
+            let ch = letter as char;
+            if ch == system_drive {
+                continue;
+            }
+            let drive_root = PathBuf::from(format!("{ch}:\\"));
+            if drive_root.exists() {
+                roots.push(drive_root);
+            }
+        }
+    }
+
+    roots
+}
+
 /// Ensures the sidecar (or dev Python core) process is spawned without blocking on HTTP readiness.
 fn ensure_core_spawned(state: &PythonCoreState) -> Result<String, String> {
     if state.is_shutting_down() {
@@ -437,6 +528,13 @@ fn ensure_core_spawned(state: &PythonCoreState) -> Result<String, String> {
 
     cmd.args(["--mode", "daemon", "--port", "8000"])
         .env("SHARDAI_ENGINE_PORT", "8000");
+    if let Some(allowed_dirs) = build_allowed_model_dirs_with(
+        std::env::var_os("SHARDAI_ALLOWED_MODEL_DIRS").as_deref(),
+        resolve_user_home_dir(),
+        &default_platform_extra_model_roots(),
+    ) {
+        cmd.env("SHARDAI_ALLOWED_MODEL_DIRS", allowed_dirs);
+    }
     configure_background_command(&mut cmd);
 
     spawn_and_register_child(state, &mut guard, cmd, &launch_label)
@@ -1380,5 +1478,24 @@ Pages inactive:                               0.
             source.contains("handle_window_event(&state, event);"),
             "on_window_event must delegate to handle_window_event"
         );
+    }
+
+    #[test]
+    fn test_build_allowed_model_dirs_merges_home_and_existing_env() {
+        let existing_dir = std::env::temp_dir().join("shardai-custom-models-test");
+        let home_dir = std::env::temp_dir().join("shardai-home-test");
+        let existing_os = std::env::join_paths([&existing_dir]).expect("join existing");
+        let extra = vec![std::env::temp_dir()];
+
+        let merged = build_allowed_model_dirs_with(
+            Some(existing_os.as_os_str()),
+            Some(home_dir.clone()),
+            &extra,
+        )
+        .expect("expected non-empty allowed model dirs");
+        let parsed: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert!(parsed.contains(&existing_dir));
+        assert!(parsed.contains(&home_dir));
+        assert!(parsed.contains(&std::env::temp_dir()));
     }
 }

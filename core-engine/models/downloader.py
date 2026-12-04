@@ -182,6 +182,48 @@ def validate_direct_url_syntax_and_host(url: str) -> tuple[str, int]:
     return host, port
 
 
+def normalize_direct_gguf_url(raw_url: str) -> str:
+    """Normalize direct `.gguf` download URLs (e.g., rewriting Hugging Face `/blob/` links to `/resolve/`)."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return cleaned
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if host in ("huggingface.co", "www.huggingface.co") and "/blob/" in parsed.path:
+        segments = [seg for seg in parsed.path.split("/") if seg]
+        if len(segments) >= 5 and segments[2] == "blob":
+            rewritten_path = "/" + "/".join([segments[0], segments[1], "resolve", *segments[3:]])
+            return urlunparse(
+                (
+                    parsed.scheme,
+                    parsed.netloc,
+                    rewritten_path,
+                    parsed.params,
+                    parsed.query,
+                    parsed.fragment,
+                )
+            )
+    return cleaned
+
+
+def is_direct_gguf_url(raw_input: str) -> bool:
+    """Return True when `raw_input` is a direct HTTP(S) `.gguf` download URL rather than an HF repo page."""
+    cleaned = raw_input.strip()
+    lowered = cleaned.lower()
+    if not (lowered.startswith("http://") or lowered.startswith("https://")):
+        return False
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").rstrip(".").lower()
+    path_lower = parsed.path.lower()
+    if host not in ("huggingface.co", "www.huggingface.co"):
+        return True
+    return (
+        "/resolve/" in path_lower
+        or "/blob/" in path_lower
+        or path_lower.endswith(".gguf")
+    )
+
+
 def _build_pinned_request_target(
     url: str,
     pinned_ip: str | None,
@@ -485,24 +527,55 @@ def sanitize_catalog_entry(entry: Any) -> dict[str, Any] | None:
     mmproj_filename = (
         raw_mmproj.strip() if isinstance(raw_mmproj, str) and raw_mmproj.strip() else None
     )
+    if (
+        mmproj_filename is not None
+        and filename is not None
+        and Path(mmproj_filename).name.lower() == Path(filename).name.lower()
+    ):
+        mmproj_filename = None
 
     raw_task = entry.get("task")
     normalized_task = raw_task.strip().lower() if isinstance(raw_task, str) else ""
     task: str | None = normalized_task if normalized_task in VALID_CATALOG_TASKS else None
+
+    repo_lower = f"{entry_id} {repo_id}".lower()
+    if mmproj_filename is None and any(
+        img_tok in repo_lower
+        for img_tok in ("qwen-image", "qwen_image", "flux.", "flux-", "flux1", "flux2", "z-image")
+    ):
+        task = "image"
+    elif mmproj_filename is None and any(
+        vid_tok in repo_lower for vid_tok in ("wan2", "wan-2", "ti2v", "ltx-2", "ltx2", "cogvideo")
+    ):
+        task = "video"
+    if task in ("image", "video"):
+        mmproj_filename = None
 
     raw_modality = entry.get("modality")
     normalized_modality = (
         raw_modality.strip().lower() if isinstance(raw_modality, str) else ""
     )
     modality: str | None = (
-        normalized_modality
-        if normalized_modality in VALID_CATALOG_MODALITIES
-        else ("vision" if mmproj_filename is not None else None)
+        (
+            normalized_modality
+            if normalized_modality in VALID_CATALOG_MODALITIES and normalized_modality != "vision"
+            else None
+        )
+        if task in ("image", "video")
+        else (
+            normalized_modality
+            if normalized_modality in VALID_CATALOG_MODALITIES
+            else ("vision" if mmproj_filename is not None else None)
+        )
     )
 
     raw_category = entry.get("category")
     category: str | None = (
-        raw_category.strip() if isinstance(raw_category, str) and raw_category.strip() else None
+        "image-generation"
+        if (task == "image" and (not isinstance(raw_category, str) or raw_category.strip().lower() == "vision"))
+        else (
+            raw_category.strip() if isinstance(raw_category, str) and raw_category.strip() else None
+        )
     )
 
     return {
@@ -1607,11 +1680,15 @@ class ModelDownloader:
             )
 
         if resolved.is_dir():
-            if not (resolved / "config.json").is_file() and not (
+            has_hf_or_diffusers_cfg = (resolved / "config.json").is_file() or (
                 resolved / "model_index.json"
-            ).is_file():
+            ).is_file()
+            has_valid_gguf = any(
+                has_gguf_magic(p) for p in sorted(resolved.glob("*.gguf")) if p.is_file()
+            )
+            if not has_hf_or_diffusers_cfg and not has_valid_gguf:
                 raise FileNotFoundError(
-                    f"Local model directory missing config.json or model_index.json: {resolved}"
+                    f"Local model directory missing config.json, model_index.json, or .gguf file: {resolved}"
                 )
             return resolved
 
@@ -2092,13 +2169,14 @@ class ModelDownloader:
 
     def resolve_direct_url_path(self, url: str, filename: str | None = None) -> Path:
         """Validate an HTTP/HTTPS `.gguf` URL and resolve a safe destination inside `~/.shardai/models/`."""
-        validate_direct_url_syntax_and_host(url)
-        parsed = urlparse(url.strip())
+        normalized_url = normalize_direct_gguf_url(url)
+        validate_direct_url_syntax_and_host(normalized_url)
+        parsed = urlparse(normalized_url)
 
         raw_name = (filename or "").strip() or unquote(Path(parsed.path).name)
         safe_base = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).name).strip("._")
         if not safe_base or not safe_base.lower().endswith(".gguf"):
-            url_tag = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+            url_tag = hashlib.sha256(normalized_url.encode("utf-8")).hexdigest()[:12]
             stem = safe_base[:-5] if safe_base.lower().endswith(".gguf") else (safe_base or "model")
             safe_base = f"{stem}_{url_tag}.gguf"
 
@@ -2851,6 +2929,7 @@ class ModelDownloader:
         shard_range_resolver: ShardRangeResolver | None = None,
     ) -> Path:
         """Stream a `.gguf` file from a validated public HTTP/HTTPS URL into `~/.shardai/models/`."""
+        url = normalize_direct_gguf_url(url)
         target_path = self.resolve_direct_url_path(url, filename=filename)
         initial_pinned_ip = await self._validate_direct_url_target(url)
         min_bytes = (
@@ -3174,6 +3253,17 @@ class ModelDownloader:
                 else None
             )
         )
+        if (
+            resolved_mmproj is not None
+            and resolved_filename is not None
+            and Path(resolved_mmproj).name.lower() == Path(resolved_filename).name.lower()
+        ):
+            resolved_mmproj = None
+        if catalog_entry and str(catalog_entry.get("task") or "").strip().lower() in (
+            "image",
+            "video",
+        ):
+            resolved_mmproj = None
         is_vision_catalog = bool(
             catalog_entry
             and (
@@ -3579,11 +3669,7 @@ class ModelDownloader:
 
         # Infer direct_url or local_file when caller uses default source_type with a URL / .gguf path
         if effective_source in ("catalog", "huggingface"):
-            if (lowered.startswith("http://") or lowered.startswith("https://")) and (
-                "huggingface.co/" not in lowered
-                or "/resolve/" in lowered
-                or lowered.endswith(".gguf")
-            ):
+            if is_direct_gguf_url(cleaned_id):
                 effective_source = "direct_url"
             elif Path(cleaned_id).suffix.lower() == ".gguf" and (
                 Path(cleaned_id).is_absolute()
@@ -3596,38 +3682,107 @@ class ModelDownloader:
         if effective_source == "local_file":
             local_path = self.resolve_safe_local_model_path(cleaned_id)
             if local_path.is_dir():
-                self._resolved_mmproj_paths[cleaned_id] = None
-                _emit(
-                    DownloadProgressEvent(
-                        model_id=model_id,
-                        status="cached",
-                        progress_percent=100.0,
-                        local_path=str(local_path),
-                        message=f"Local model directory ready ({local_path.name}).",
+                if (local_path / "config.json").is_file() or (
+                    local_path / "model_index.json"
+                ).is_file():
+                    self._resolved_mmproj_paths[cleaned_id] = None
+                    _emit(
+                        DownloadProgressEvent(
+                            model_id=model_id,
+                            status="cached",
+                            progress_percent=100.0,
+                            local_path=str(local_path),
+                            message=f"Local model directory ready ({local_path.name}).",
+                        )
                     )
-                )
-                return DownloadedModelArtifacts(model_path=local_path, mmproj_path=None)
+                    return DownloadedModelArtifacts(model_path=local_path, mmproj_path=None)
+
+                # Directory containing .gguf weights without HF/Diffusers JSON: pick primary .gguf
+                gguf_candidates = [
+                    p
+                    for p in sorted(local_path.glob("*.gguf"))
+                    if p.is_file() and has_gguf_magic(p)
+                ]
+                primary_ggufs = [
+                    p for p in gguf_candidates if "mmproj" not in p.name.lower()
+                ]
+                chosen_gguf: Path | None = None
+                if filename and filename.strip():
+                    wanted_name = Path(filename.strip()).name
+                    chosen_gguf = next(
+                        (p for p in gguf_candidates if p.name == wanted_name),
+                        None,
+                    )
+                    if chosen_gguf is None:
+                        raise FileNotFoundError(
+                            f"Requested .gguf filename '{wanted_name}' not found in {local_path}"
+                        )
+                elif primary_ggufs:
+                    chosen_gguf = primary_ggufs[0]
+                elif gguf_candidates:
+                    chosen_gguf = gguf_candidates[0]
+                if chosen_gguf is None:
+                    raise FileNotFoundError(f"No valid .gguf file found in {local_path}")
+                local_path = self.resolve_safe_local_model_path(str(chosen_gguf))
+
+            from models.media_generator import detect_generative_media_kind
+
+            is_generative_media = (
+                detect_generative_media_kind(cleaned_id, str(local_path)) is not None
+            )
 
             resolved_local_mmproj: Path | None = None
             if mmproj_filename and mmproj_filename.strip():
-                raw_mmproj = Path(mmproj_filename.strip())
-                candidate_mmproj = (
-                    raw_mmproj
-                    if raw_mmproj.is_absolute()
-                    else (local_path.parent / raw_mmproj.name)
-                )
-                resolved_local_mmproj = self.resolve_safe_local_model_path(str(candidate_mmproj))
+                clean_mmproj = mmproj_filename.strip()
+                if clean_mmproj not in (local_path.name, str(local_path)):
+                    if clean_mmproj.lower().startswith(("http://", "https://")):
+                        resolved_local_mmproj = await self._ensure_direct_url_downloaded(
+                            url=normalize_direct_gguf_url(clean_mmproj),
+                            filename=None,
+                            _emit=_emit,
+                        )
+                    else:
+                        raw_mmproj = Path(clean_mmproj).expanduser()
+                        candidate_mmproj = (
+                            raw_mmproj
+                            if (
+                                raw_mmproj.is_absolute()
+                                or clean_mmproj.startswith((".", "~"))
+                                or "/" in clean_mmproj
+                                or "\\" in clean_mmproj
+                            )
+                            else (local_path.parent / raw_mmproj.name)
+                        )
+                        resolved_local_mmproj = self.resolve_safe_local_model_path(
+                            str(candidate_mmproj)
+                        )
             elif (
-                "mmproj" not in local_path.name.lower()
-                and local_path.parent.resolve() != self.models_dir.resolve()
+                not is_generative_media
+                and "mmproj" not in local_path.name.lower()
             ):
+                in_shared_models_dir = (
+                    local_path.parent.resolve() == self.models_dir.resolve()
+                )
                 llm_embedding_length = _read_gguf_llm_embedding_length(local_path)
+                model_stem_lower = re.sub(
+                    r"[-_]?(q\d[_a-z0-9]*|iq\d[_a-z0-9]*|bf16|fp16|f16|f32)$",
+                    "",
+                    local_path.stem.lower(),
+                )
                 sibling_names: list[str] = []
                 for p in sorted(local_path.parent.glob("*.gguf")):
                     if p.resolve() == local_path or "mmproj" not in p.name.lower():
                         continue
-                    if llm_embedding_length is not None:
-                        mmproj_proj_dim = _read_gguf_mmproj_projection_dim(p)
+                    mmproj_proj_dim = _read_gguf_mmproj_projection_dim(p)
+                    if in_shared_models_dir:
+                        if (
+                            llm_embedding_length is None
+                            or mmproj_proj_dim != llm_embedding_length
+                            or not model_stem_lower
+                            or model_stem_lower not in p.stem.lower()
+                        ):
+                            continue
+                    elif llm_embedding_length is not None:
                         if mmproj_proj_dim is not None and mmproj_proj_dim != llm_embedding_length:
                             logger.debug(
                                 "Skipping incompatible sibling mmproj '%s' "
@@ -3767,16 +3922,34 @@ class ModelDownloader:
             )
 
         if effective_source == "direct_url":
+            normalized_url = normalize_direct_gguf_url(cleaned_id)
             direct_path = await self._ensure_direct_url_downloaded(
-                url=cleaned_id,
+                url=normalized_url,
                 filename=filename,
                 _emit=_emit,
                 shard_layer_start=shard_layer_start,
                 shard_layer_end=shard_layer_end,
                 shard_range_resolver=shard_range_resolver,
             )
-            self._resolved_mmproj_paths[cleaned_id] = None
-            return DownloadedModelArtifacts(model_path=direct_path, mmproj_path=None)
+            resolved_url_mmproj: Path | None = None
+            if mmproj_filename and mmproj_filename.strip():
+                clean_mmproj = mmproj_filename.strip()
+                if clean_mmproj.lower().startswith(("http://", "https://")):
+                    norm_mmproj_url = normalize_direct_gguf_url(clean_mmproj)
+                    if norm_mmproj_url != normalized_url:
+                        resolved_url_mmproj = await self._ensure_direct_url_downloaded(
+                            url=norm_mmproj_url,
+                            filename=None,
+                            _emit=_emit,
+                        )
+                elif clean_mmproj not in (direct_path.name, str(direct_path)):
+                    resolved_url_mmproj = self.resolve_safe_local_model_path(clean_mmproj)
+            self._resolved_mmproj_paths[cleaned_id] = resolved_url_mmproj
+            self._resolved_mmproj_paths[normalized_url] = resolved_url_mmproj
+            return DownloadedModelArtifacts(
+                model_path=direct_path,
+                mmproj_path=resolved_url_mmproj,
+            )
 
         # Support already-downloaded local HF Safetensors directories inside approved roots
         local_candidate = Path(cleaned_id)

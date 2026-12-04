@@ -41,7 +41,9 @@ from models.downloader import (
     SUPPORTED_MODELS,
     DownloadProgressEvent,
     ModelDownloader,
+    is_direct_gguf_url,
     is_offline_mode,
+    normalize_direct_gguf_url,
     normalize_hf_repo_id,
 )
 from shard_engine import __version__ as SHARDAI_VERSION
@@ -89,6 +91,7 @@ SINGLE_DASH_LONG_FLAGS: frozenset[str] = frozenset(
         "host",
         "json",
         "max-tokens",
+        "mmproj",
         "mode",
         "model",
         "network",
@@ -348,23 +351,28 @@ def resolve_model_spec(
         )
         return repo_id, ModelSourceType.CATALOG, resolved_file
 
-    # 2. HTTP(S) URLs: distinguish direct .gguf / /resolve/ downloads from HF repo URLs
+    # 2. HTTP(S) URLs: distinguish direct .gguf / /resolve/ / /blob/ downloads from HF repo URLs
     lowered = cleaned.lower()
     if lowered.startswith("http://") or lowered.startswith("https://"):
-        if (
-            "huggingface.co/" not in lowered
-            or "/resolve/" in lowered
-            or "/blob/" in lowered
-            or lowered.endswith(".gguf")
-        ):
-            return cleaned, ModelSourceType.DIRECT_URL, cleaned_filename
+        if is_direct_gguf_url(cleaned):
+            return normalize_direct_gguf_url(cleaned), ModelSourceType.DIRECT_URL, cleaned_filename
         return normalize_hf_repo_id(cleaned), ModelSourceType.HUGGINGFACE, cleaned_filename
 
-    # 3. Local .gguf file path or local model directory containing config.json
+    # 3. Local .gguf file path or local model directory containing config.json / model_index.json / .gguf
     expanded = Path(cleaned).expanduser()
     if expanded.suffix.lower() == ".gguf" or (
         expanded.exists()
-        and (expanded.is_file() or (expanded.is_dir() and (expanded / "config.json").is_file()))
+        and (
+            expanded.is_file()
+            or (
+                expanded.is_dir()
+                and (
+                    (expanded / "config.json").is_file()
+                    or (expanded / "model_index.json").is_file()
+                    or any(expanded.glob("*.gguf"))
+                )
+            )
+        )
     ):
         return str(expanded), ModelSourceType.LOCAL_FILE, cleaned_filename
 
@@ -373,6 +381,34 @@ def resolve_model_spec(
         return cleaned, ModelSourceType.CATALOG, cleaned_filename
 
     return cleaned, ModelSourceType.HUGGINGFACE, cleaned_filename
+
+
+def _authorize_cli_local_paths(*raw_paths: str | None) -> None:
+    """Authorize parent directories of explicit local CLI model/mmproj paths for in-process runs."""
+    existing_raw = os.getenv("SHARDAI_ALLOWED_MODEL_DIRS", "").strip()
+    roots: list[str] = [
+        item.strip() for item in existing_raw.split(os.pathsep) if item.strip()
+    ]
+    changed = False
+    for raw in raw_paths:
+        if not raw or not raw.strip():
+            continue
+        cleaned = raw.strip()
+        if cleaned.lower().startswith(("http://", "https://")):
+            continue
+        expanded = Path(cleaned).expanduser()
+        target_dir: Path | None = None
+        if expanded.exists():
+            target_dir = expanded.resolve() if expanded.is_dir() else expanded.resolve().parent
+        elif expanded.is_absolute() or cleaned.startswith((".", "~")) or "\\" in cleaned:
+            target_dir = expanded.resolve().parent
+        if target_dir is not None:
+            dir_str = str(target_dir)
+            if dir_str not in roots:
+                roots.append(dir_str)
+                changed = True
+    if changed:
+        os.environ["SHARDAI_ALLOWED_MODEL_DIRS"] = os.pathsep.join(roots)
 
 
 def _strip_local_token_on_non_loopback_request(request: httpx.Request) -> None:
@@ -820,6 +856,8 @@ def root_callback(
         if effective_mode not in ("daemon", "cli"):
             raise typer.BadParameter("mode must be either 'daemon' or 'cli'.")
         if effective_mode == "cli":
+            if source_type == ModelSourceType.LOCAL_FILE or Path(model).expanduser().suffix.lower() == ".gguf":
+                _authorize_cli_local_paths(model)
             cli_request = StartNodeRequest(
                 node_id="shardai-cli-node",
                 model_id=model,
@@ -897,6 +935,11 @@ def create(
         "-f",
         help="Optional specific .gguf filename inside a HuggingFace repo.",
     ),
+    mmproj: str | None = typer.Option(
+        None,
+        "--mmproj",
+        help="Optional Vision mmproj .gguf filename, local path, or direct URL.",
+    ),
     p2p_port: int = typer.Option(
         49152,
         "--p2p-port",
@@ -960,6 +1003,7 @@ def create(
         filename=filename,
         catalog_entries=catalog_entries,
     )
+    cleaned_mmproj = mmproj.strip() if mmproj and mmproj.strip() else None
 
     target_room = (
         room.strip()
@@ -971,6 +1015,7 @@ def create(
         model_id=resolved_model,
         source_type=resolved_source,
         filename=resolved_filename,
+        mmproj_filename=cleaned_mmproj,
         network_mode=network,
         room_id=target_room,
         room_key=room_key,
@@ -994,6 +1039,11 @@ def create(
             _print_node_banner(payload, network.value)
         return
 
+    if resolved_source == ModelSourceType.LOCAL_FILE or cleaned_mmproj:
+        _authorize_cli_local_paths(
+            resolved_model if resolved_source == ModelSourceType.LOCAL_FILE else None,
+            cleaned_mmproj,
+        )
     _run_standalone_node(
         host=safe_host,
         port=port,
@@ -1050,6 +1100,11 @@ def join(
         "--filename",
         "-f",
         help="Optional specific .gguf filename inside a HuggingFace repo.",
+    ),
+    mmproj: str | None = typer.Option(
+        None,
+        "--mmproj",
+        help="Optional Vision mmproj .gguf filename, local path, or direct URL.",
     ),
     p2p_port: int = typer.Option(
         49152,
@@ -1122,12 +1177,14 @@ def join(
         filename=filename,
         catalog_entries=catalog_entries,
     )
+    cleaned_mmproj = mmproj.strip() if mmproj and mmproj.strip() else None
 
     request = StartNodeRequest(
         node_id=node_id,
         model_id=resolved_model,
         source_type=resolved_source,
         filename=resolved_filename,
+        mmproj_filename=cleaned_mmproj,
         network_mode=network,
         room_id=target_room,
         room_key=room_key,
@@ -1150,6 +1207,11 @@ def join(
             _print_node_banner(payload, network.value)
         return
 
+    if resolved_source == ModelSourceType.LOCAL_FILE or cleaned_mmproj:
+        _authorize_cli_local_paths(
+            resolved_model if resolved_source == ModelSourceType.LOCAL_FILE else None,
+            cleaned_mmproj,
+        )
     _run_standalone_node(
         host=safe_host,
         port=port,
@@ -1754,6 +1816,11 @@ def pull(
         "-f",
         help="Optional specific .gguf filename in a HuggingFace repo.",
     ),
+    mmproj: str | None = typer.Option(
+        None,
+        "--mmproj",
+        help="Optional Vision mmproj .gguf filename, local path, or direct URL.",
+    ),
     ram: int | None = typer.Option(
         None,
         "--ram",
@@ -1808,6 +1875,7 @@ def pull(
         filename=filename,
         catalog_entries=catalog_entries,
     )
+    cleaned_mmproj = mmproj.strip() if mmproj and mmproj.strip() else None
 
     if daemon_running:
         params: dict[str, str | int] = {
@@ -1816,6 +1884,8 @@ def pull(
         }
         if resolved_filename is not None:
             params["filename"] = resolved_filename
+        if cleaned_mmproj is not None:
+            params["mmproj_filename"] = cleaned_mmproj
         if ram is not None:
             params["ram_gb"] = ram
 
@@ -1867,6 +1937,11 @@ def pull(
         if not json_output:
             typer.echo(f"[{evt.progress_percent:5.1f}%] {evt.message or evt.status}")
 
+    if resolved_source == ModelSourceType.LOCAL_FILE or cleaned_mmproj:
+        _authorize_cli_local_paths(
+            resolved_model if resolved_source == ModelSourceType.LOCAL_FILE else None,
+            cleaned_mmproj,
+        )
     try:
         local_path = asyncio.run(
             ModelDownloader().ensure_model_downloaded(
@@ -1874,6 +1949,7 @@ def pull(
                 on_event=_on_evt,
                 source_type=resolved_source.value,
                 filename=resolved_filename,
+                mmproj_filename=cleaned_mmproj,
             )
         )
     except Exception as exc:
