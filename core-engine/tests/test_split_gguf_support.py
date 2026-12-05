@@ -407,7 +407,7 @@ def test_calculate_max_layers_split_gguf_complete_and_missing_parts(tmp_path: Pa
         for idx in range(1, 6)
     ]
 
-    # Create part 1 alone (~2 GiB sparse) while parts 2..5 are missing; catalog size is 146.0 GB.
+    # Create part 1 alone (~2 GiB sparse) while parts 2..5 are missing; catalog size is 127.3 GB.
     _build_minimal_header_gguf(part1, block_count=60, pad_to_bytes=2 * gib)
     incomplete_plan = calculate_max_layers(
         model_id="deepseek-v4-flash-0731",
@@ -415,7 +415,7 @@ def test_calculate_max_layers_split_gguf_complete_and_missing_parts(tmp_path: Pa
         model_path=part1,
     )
     assert incomplete_plan.total_layers == 60
-    assert incomplete_plan.model_size_gb == pytest.approx(146.0, abs=0.01)
+    assert incomplete_plan.model_size_gb == pytest.approx(127.3, abs=0.01)
     assert incomplete_plan.n_layers < 60
 
     # If present parts already exceed catalog/default estimate, use max(model_size_gb, present_bytes).

@@ -30,7 +30,11 @@ from models.chat_normalizer import (
     UNIVERSAL_NATIVE_STOP_SEQUENCES,
     sanitize_chat_messages_for_model,
 )
-from models.downloader import is_partial_gguf_shard, resolve_split_gguf_part_paths
+from models.downloader import (
+    is_offline_mode,
+    is_partial_gguf_shard,
+    resolve_split_gguf_part_paths,
+)
 from models.gguf_shard_loader import (
     GgufSimpleKVCache,
     can_load_gguf_pytorch_shard,
@@ -312,11 +316,18 @@ class ShardModelRunner:
                     except Exception:
                         part_paths = [candidate]
                     if any(is_partial_gguf_shard(p) for p in part_paths):
-                        raise RuntimeError(
-                            f"GGUF file '{candidate.name}' is a partial layer shard; "
-                            "full weights must be downloaded before running Solo full-model inference."
-                        )
-                    if candidate.stat().st_size > 1_048_576:
+                        if not is_multinode and is_offline_mode():
+                            logger.warning(
+                                "Offline mode active with partial GGUF shard '%s'; "
+                                "falling back to offline simulation mode.",
+                                candidate.name,
+                            )
+                        else:
+                            raise RuntimeError(
+                                f"GGUF file '{candidate.name}' is a partial layer shard; "
+                                "full weights must be downloaded before running Solo full-model inference."
+                            )
+                    elif candidate.stat().st_size > 1_048_576:
                         if is_multinode:
                             logger.warning(
                                 "Multi-node GGUF '%s' (layers %d..%d/%d) is unsupported by PyTorch "
