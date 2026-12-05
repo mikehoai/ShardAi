@@ -146,6 +146,9 @@ export interface NodeStatusResponse {
   p2p_rtt_ms?: number | null;
   p2p_throughput_mbps?: number | null;
   active_p2p_transport?: P2PTransportKind | null;
+  media_stage_label?: string | null;
+  media_stages?: string[];
+  compute_tier?: "cuda" | "mps" | "cpu" | null;
   connected_peers_count: number;
   peers: PeerNodeInfo[];
   session_token?: string | null;

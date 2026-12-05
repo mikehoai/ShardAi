@@ -465,6 +465,7 @@ export const Dashboard: React.FC = () => {
   const [assignedLayerRange, setAssignedLayerRange] = useState<[number, number] | null>(
     null
   );
+  const [mediaStageLabel, setMediaStageLabel] = useState<string | null>(null);
   const [coveragePercent, setCoveragePercent] = useState<number>(0);
   const [isSwarmReady, setIsSwarmReady] = useState<boolean>(false);
   const [connectedPeersCount, setConnectedPeersCount] = useState<number>(0);
@@ -895,6 +896,7 @@ export const Dashboard: React.FC = () => {
         : null
     );
     setActiveP2pTransport(statusData.active_p2p_transport ?? null);
+    setMediaStageLabel(statusData.media_stage_label ?? null);
   };
 
   const resetSharingState = useCallback((): void => {
@@ -902,6 +904,7 @@ export const Dashboard: React.FC = () => {
     setSessionToken(null);
     setAssignedRole("primary");
     setAssignedLayerRange(null);
+    setMediaStageLabel(null);
     setCoveragePercent(0);
     setIsSwarmReady(false);
     setSsdOffloadActive(false);
@@ -2308,6 +2311,12 @@ export const Dashboard: React.FC = () => {
                     : "Idle"}
                 </strong>
               </div>
+              {isSharing && mediaStageLabel && (
+                <div className="sidebar-telemetry-row">
+                  <span style={{ color: "var(--text-muted)" }}>Media Stage</span>
+                  <strong>{mediaStageLabel}</strong>
+                </div>
+              )}
               <div className="sidebar-telemetry-row">
                 <span style={{ color: "var(--text-muted)" }}>Peers</span>
                 <strong>{connectedPeersCount}</strong>

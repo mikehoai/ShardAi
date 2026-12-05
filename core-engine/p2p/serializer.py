@@ -59,10 +59,13 @@ DEFAULT_COMPRESSION_THRESHOLD_BYTES: int = 32 * 1024
 # Codec flag bits for wire tensor compression (50% BF16 / 75% INT8 wire bandwidth reduction)
 # and v2+ routing metadata extension (`origin_ip` IPv6 + `origin_peer_id`).
 ACTIVATION_ROUTING_EXT_FLAG: int = 0x20
+BUNDLE_RESPONSE_FLAG: int = 0x10
 TENSOR_DTYPE_BFLOAT16_FLAG: int = 0x40
 TENSOR_DTYPE_INT8_FLAG: int = 0x80
 AUTO_BF16_WIRE_MIN_BYTES: int = 16 * 1024
 AUTO_INT8_WIRE_MIN_BYTES: int = 16 * 1024
+MAX_TENSOR_BUNDLE_COUNT: int = 32
+MAX_TENSOR_BUNDLE_META_BYTES: int = 64 * 1024
 
 # Strict UTF-8 byte caps for wire endpoint IPs and peer identifiers
 MAX_ENDPOINT_IP_BYTES: int = 64
@@ -78,6 +81,7 @@ class PacketType(IntEnum):
     INFERENCE_REQUEST = 3
     INFERENCE_ERROR = 4
     INFERENCE_HEARTBEAT = 5
+    TENSOR_BUNDLE = 6
 
 
 class CompressionCodec(IntEnum):
@@ -148,6 +152,22 @@ INFERENCE_ERROR_HEADER_STRUCT = struct.Struct("!4sBB16sH")
 # - H  : progress_index (uint16)
 INFERENCE_HEARTBEAT_HEADER_STRUCT = struct.Struct("!4sBB16sH")
 
+# 52-byte big-endian binary header for TENSOR_BUNDLE frames:
+# - 4s : magic ("SHRD")
+# - B  : packet_type (PacketType.TENSOR_BUNDLE = 6)
+# - B  : flags (bits 0..3=codec, 0x10=is_response, 0x20=routing_ext)
+# - 16s: request_id (16-byte UUID)
+# - 4s : origin_ip (IPv4 packed bytes)
+# - H  : origin_port (uint16)
+# - H  : current_layer (uint16)
+# - H  : total_layers (uint16)
+# - H  : step_index (uint16)
+# - H  : total_steps (uint16)
+# - I  : manifest_len (uint32)
+# - I  : uncompressed_blob_len (uint32)
+# - I  : crc32_checksum (uint32 over manifest_bytes + wire_blob)
+TENSOR_BUNDLE_HEADER_STRUCT = struct.Struct("!4sBB16s4sHHHHHIII")
+
 
 @dataclass(frozen=True, slots=True)
 class ActivationFrame:
@@ -212,6 +232,26 @@ class InferenceHeartbeatFrame:
     request_id: str
     is_computing: bool
     progress_index: int
+
+
+@dataclass(frozen=True, slots=True)
+class TensorBundleFrame:
+    """Deserialized named multi-tensor bundle for distributed Diffusion/DiT stages."""
+
+    request_id: str
+    stage_kind: str
+    step_index: int
+    total_steps: int
+    current_layer: int
+    total_layers: int
+    origin_ip: str
+    origin_port: int
+    origin_peer_id: str | None
+    is_response: bool
+    tensors: dict[str, np.ndarray]
+    metadata: dict[str, Any]
+    compressed: bool
+    wire_bytes: int
 
 
 def float32_bytes_to_bfloat16_bytes(raw_f32: bytes) -> bytes:
@@ -1297,4 +1337,323 @@ def deserialize_inference_heartbeat(frame_bytes: bytes) -> InferenceHeartbeatFra
         request_id=str(uuid.UUID(bytes=req_uuid_bytes)),
         is_computing=bool(status_flag),
         progress_index=progress_index,
+    )
+
+
+_BUNDLE_SUPPORTED_NP_DTYPES: dict[str, np.dtype[Any]] = {
+    "float32": np.dtype("<f4"),
+    "float16": np.dtype("<f2"),
+    "int64": np.dtype("<i8"),
+    "int32": np.dtype("<i4"),
+    "uint8": np.dtype("u1"),
+    "bool": np.dtype("?"),
+}
+
+
+def _coerce_array_for_bundle(value: Any) -> np.ndarray:
+    """Convert a NumPy ndarray or PyTorch tensor cleanly to a contiguous ndarray without pickle."""
+    if isinstance(value, np.ndarray):
+        arr = np.ascontiguousarray(value)
+    elif hasattr(value, "detach") and hasattr(value, "cpu"):
+        # Support bfloat16 PyTorch tensors safely by upcasting to float32 before numpy().
+        tensor = value.detach().cpu()
+        if str(getattr(tensor, "dtype", "")) == "torch.bfloat16":
+            arr = np.ascontiguousarray(tensor.float().numpy())
+        else:
+            arr = np.ascontiguousarray(tensor.numpy())
+    else:
+        arr = np.ascontiguousarray(np.asarray(value))
+
+    dtype_name = str(arr.dtype)
+    if dtype_name not in _BUNDLE_SUPPORTED_NP_DTYPES:
+        arr = arr.astype(np.float32, copy=False)
+    else:
+        arr = arr.astype(_BUNDLE_SUPPORTED_NP_DTYPES[dtype_name], copy=False)
+    return np.ascontiguousarray(arr)
+
+
+def serialize_tensor_bundle(
+    *,
+    request_id: str,
+    stage_kind: str,
+    tensors: dict[str, Any],
+    origin_ip: str,
+    origin_port: int,
+    current_layer: int = 0,
+    total_layers: int = 32,
+    step_index: int = 0,
+    total_steps: int = 1,
+    metadata: dict[str, Any] | None = None,
+    origin_peer_id: str | None = None,
+    is_response: bool = False,
+    use_bfloat16_wire: bool = True,
+    force_compression: bool = True,
+) -> bytes:
+    """Pack named tensors and JSON metadata into a CRC32-verified binary TENSOR_BUNDLE frame."""
+    if not (1 <= int(origin_port) <= 65535):
+        raise ValueError(f"Invalid origin_port in tensor bundle: {origin_port}")
+    cleaned_stage = str(stage_kind or "").strip()
+    if not cleaned_stage or len(cleaned_stage) > 64:
+        raise ValueError("TensorBundle stage_kind must be 1..64 characters.")
+    if not isinstance(tensors, dict) or len(tensors) > MAX_TENSOR_BUNDLE_COUNT:
+        raise ValueError(
+            f"TensorBundle tensor count must be 0..{MAX_TENSOR_BUNDLE_COUNT}."
+        )
+
+    req_uuid_bytes = uuid.UUID(request_id).bytes
+    origin_ip_bytes, canonical_origin_ip, is_ipv6 = _parse_wire_ip(origin_ip)
+    normalized_peer_id = _validate_peer_id(origin_peer_id)
+
+    tensor_entries: list[dict[str, Any]] = []
+    blob_parts: list[bytes] = []
+    offset = 0
+    for name, raw_val in tensors.items():
+        if not isinstance(name, str) or not name.strip() or len(name) > 128:
+            raise ValueError(f"Invalid tensor name in bundle: {name!r}")
+        arr = _coerce_array_for_bundle(raw_val)
+        logical_dtype = str(arr.dtype)
+        raw_bytes = arr.tobytes()
+        wire_dtype = logical_dtype
+        if (
+            use_bfloat16_wire
+            and arr.dtype == np.dtype("<f4")
+            and len(raw_bytes) >= 4
+            and (len(raw_bytes) % 4) == 0
+        ):
+            wire_bytes_part = float32_bytes_to_bfloat16_bytes(raw_bytes)
+            wire_dtype = "bfloat16"
+        else:
+            wire_bytes_part = raw_bytes
+        nbytes = len(wire_bytes_part)
+        if offset + nbytes > MAX_UNCOMPRESSED_TENSOR_BYTES:
+            raise ValueError(
+                f"TensorBundle uncompressed blob exceeds {MAX_UNCOMPRESSED_TENSOR_BYTES} bytes."
+            )
+        tensor_entries.append(
+            {
+                "name": name,
+                "shape": [int(dim) for dim in arr.shape],
+                "dtype": logical_dtype,
+                "wire_dtype": wire_dtype,
+                "offset": offset,
+                "nbytes": nbytes,
+            }
+        )
+        blob_parts.append(wire_bytes_part)
+        offset += nbytes
+
+    uncompressed_blob = b"".join(blob_parts)
+    uncompressed_blob_len = len(uncompressed_blob)
+
+    manifest_obj = {
+        "stage": cleaned_stage,
+        "meta": metadata if isinstance(metadata, dict) else {},
+        "tensors": tensor_entries,
+    }
+    manifest_bytes = json.dumps(
+        manifest_obj, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    if len(manifest_bytes) > MAX_TENSOR_BUNDLE_META_BYTES:
+        raise ValueError(
+            f"TensorBundle manifest ({len(manifest_bytes)} bytes) exceeds "
+            f"{MAX_TENSOR_BUNDLE_META_BYTES} byte limit."
+        )
+
+    should_compress = force_compression or uncompressed_blob_len >= DEFAULT_COMPRESSION_THRESHOLD_BYTES
+    if should_compress and uncompressed_blob_len > 0:
+        wire_blob, codec = _compress_buffer(uncompressed_blob)
+        if len(wire_blob) >= uncompressed_blob_len:
+            wire_blob = uncompressed_blob
+            codec = CompressionCodec.NONE
+    else:
+        wire_blob = uncompressed_blob
+        codec = CompressionCodec.NONE
+
+    crc = zlib.crc32(manifest_bytes + wire_blob) & 0xFFFFFFFF
+
+    ext_flag = ACTIVATION_ROUTING_EXT_FLAG if (is_ipv6 or normalized_peer_id is not None) else 0
+    resp_flag = BUNDLE_RESPONSE_FLAG if is_response else 0
+    flags_byte = (int(codec) & 0x0F) | resp_flag | ext_flag
+
+    header = TENSOR_BUNDLE_HEADER_STRUCT.pack(
+        MAGIC_HEADER,
+        int(PacketType.TENSOR_BUNDLE),
+        flags_byte,
+        req_uuid_bytes,
+        origin_ip_bytes,
+        int(origin_port),
+        max(0, min(65535, int(current_layer))),
+        max(1, min(65535, int(total_layers))),
+        max(0, min(65535, int(step_index))),
+        max(1, min(65535, int(total_steps))),
+        len(manifest_bytes),
+        uncompressed_blob_len,
+        crc,
+    )
+
+    if ext_flag:
+        ext_ip_bytes = canonical_origin_ip.encode("utf-8") if is_ipv6 else b""
+        ext_peer_bytes = (
+            normalized_peer_id.encode("utf-8") if normalized_peer_id is not None else b""
+        )
+        ext_prefix = (
+            ROUTING_EXT_HEADER_STRUCT.pack(len(ext_ip_bytes), len(ext_peer_bytes))
+            + ext_ip_bytes
+            + ext_peer_bytes
+        )
+        return header + ext_prefix + manifest_bytes + wire_blob
+    return header + manifest_bytes + wire_blob
+
+
+def deserialize_tensor_bundle(frame_bytes: bytes) -> TensorBundleFrame:
+    """Unpack, verify, and reconstruct named NumPy arrays from a binary TENSOR_BUNDLE frame."""
+    if len(frame_bytes) < TENSOR_BUNDLE_HEADER_STRUCT.size:
+        raise ValueError("Truncated TENSOR_BUNDLE frame.")
+
+    header_slice = frame_bytes[: TENSOR_BUNDLE_HEADER_STRUCT.size]
+    cursor = TENSOR_BUNDLE_HEADER_STRUCT.size
+    (
+        magic,
+        pkt_type,
+        flags_byte,
+        req_uuid_bytes,
+        origin_ip_bytes,
+        origin_port,
+        current_layer,
+        total_layers,
+        step_index,
+        total_steps,
+        manifest_len,
+        uncompressed_blob_len,
+        expected_crc,
+    ) = TENSOR_BUNDLE_HEADER_STRUCT.unpack(header_slice)
+
+    if magic != MAGIC_HEADER or pkt_type != int(PacketType.TENSOR_BUNDLE):
+        raise ValueError("Invalid header in TENSOR_BUNDLE frame.")
+    if not (1 <= origin_port <= 65535):
+        raise ValueError(f"Invalid origin_port in TENSOR_BUNDLE: {origin_port}")
+    if manifest_len <= 0 or manifest_len > MAX_TENSOR_BUNDLE_META_BYTES:
+        raise ValueError(
+            f"Invalid TensorBundle manifest length: {manifest_len} bytes"
+        )
+    if uncompressed_blob_len < 0 or uncompressed_blob_len > MAX_UNCOMPRESSED_TENSOR_BYTES:
+        raise ValueError(
+            f"Invalid TensorBundle blob length: {uncompressed_blob_len} bytes"
+        )
+
+    codec_val = flags_byte & 0x0F
+    try:
+        codec = CompressionCodec(codec_val)
+    except ValueError as exc:
+        raise ValueError(f"Unsupported TensorBundle compression codec: {codec_val}") from exc
+    is_response = bool(flags_byte & BUNDLE_RESPONSE_FLAG)
+    has_routing_ext = bool(flags_byte & ACTIVATION_ROUTING_EXT_FLAG)
+
+    resolved_origin_ip = socket.inet_ntoa(origin_ip_bytes)
+    resolved_peer_id: str | None = None
+    if has_routing_ext:
+        if len(frame_bytes) < cursor + ROUTING_EXT_HEADER_STRUCT.size:
+            raise ValueError("Truncated routing extension header in TENSOR_BUNDLE frame.")
+        ext_ip_len, ext_peer_len = ROUTING_EXT_HEADER_STRUCT.unpack(
+            frame_bytes[cursor : cursor + ROUTING_EXT_HEADER_STRUCT.size]
+        )
+        cursor += ROUTING_EXT_HEADER_STRUCT.size
+        if ext_ip_len > MAX_ENDPOINT_IP_BYTES or ext_peer_len > MAX_PEER_ID_BYTES:
+            raise ValueError("Invalid routing extension field lengths in TENSOR_BUNDLE.")
+        if len(frame_bytes) < cursor + ext_ip_len + ext_peer_len:
+            raise ValueError("Truncated routing extension fields in TENSOR_BUNDLE frame.")
+        if ext_ip_len > 0:
+            raw_ip_str = frame_bytes[cursor : cursor + ext_ip_len].decode("utf-8")
+            resolved_origin_ip = _decode_wire_ip_field(raw_ip_str)
+        cursor += ext_ip_len
+        if ext_peer_len > 0:
+            raw_peer = frame_bytes[cursor : cursor + ext_peer_len].decode("utf-8")
+            resolved_peer_id = _validate_peer_id(raw_peer)
+        cursor += ext_peer_len
+
+    if len(frame_bytes) < cursor + manifest_len:
+        raise ValueError("Truncated manifest in TENSOR_BUNDLE frame.")
+    manifest_bytes = frame_bytes[cursor : cursor + manifest_len]
+    wire_blob = frame_bytes[cursor + manifest_len :]
+
+    actual_crc = zlib.crc32(manifest_bytes + wire_blob) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise ValueError(
+            f"Corrupted TENSOR_BUNDLE payload: CRC32 mismatch "
+            f"(expected {expected_crc:#x}, got {actual_crc:#x})"
+        )
+
+    try:
+        manifest_obj = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Malformed JSON manifest in TENSOR_BUNDLE: {exc}") from exc
+    if not isinstance(manifest_obj, dict):
+        raise ValueError("TENSOR_BUNDLE manifest must be a JSON object.")
+
+    stage_kind = str(manifest_obj.get("stage") or "").strip()
+    metadata_obj = manifest_obj.get("meta")
+    tensor_entries = manifest_obj.get("tensors")
+    if not stage_kind or not isinstance(metadata_obj, dict) or not isinstance(tensor_entries, list):
+        raise ValueError("TENSOR_BUNDLE manifest missing required stage/meta/tensors fields.")
+    if len(tensor_entries) > MAX_TENSOR_BUNDLE_COUNT:
+        raise ValueError("TENSOR_BUNDLE tensor count exceeded limit.")
+
+    raw_blob = _decompress_buffer(wire_blob, codec, uncompressed_blob_len)
+    if len(raw_blob) != uncompressed_blob_len:
+        raise ValueError("Decompressed TENSOR_BUNDLE blob length mismatch.")
+
+    reconstructed: dict[str, np.ndarray] = {}
+    for entry in tensor_entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid tensor entry in TENSOR_BUNDLE manifest.")
+        name = entry.get("name")
+        shape_raw = entry.get("shape")
+        dtype_name = entry.get("dtype")
+        wire_dtype = entry.get("wire_dtype")
+        offset = entry.get("offset")
+        nbytes = entry.get("nbytes")
+        if (
+            not isinstance(name, str)
+            or not isinstance(shape_raw, list)
+            or not all(isinstance(d, int) and d >= 0 for d in shape_raw)
+            or not isinstance(offset, int)
+            or not isinstance(nbytes, int)
+            or offset < 0
+            or nbytes < 0
+            or (offset + nbytes) > len(raw_blob)
+            or dtype_name not in _BUNDLE_SUPPORTED_NP_DTYPES
+        ):
+            raise ValueError(f"Invalid tensor descriptor in TENSOR_BUNDLE: {entry!r}")
+
+        shape = tuple(int(d) for d in shape_raw)
+        slice_bytes = raw_blob[offset : offset + nbytes]
+        if wire_dtype == "bfloat16":
+            slice_bytes = bfloat16_bytes_to_float32_bytes(slice_bytes)
+            arr_dtype = np.dtype("<f4")
+        else:
+            arr_dtype = _BUNDLE_SUPPORTED_NP_DTYPES[dtype_name]
+
+        expected_elems = math.prod(shape) if shape else 1
+        expected_bytes = expected_elems * arr_dtype.itemsize
+        if len(slice_bytes) != expected_bytes:
+            raise ValueError(
+                f"Tensor '{name}' byte count ({len(slice_bytes)}) mismatches shape {shape}."
+            )
+        reconstructed[name] = np.frombuffer(slice_bytes, dtype=arr_dtype).reshape(shape).copy()
+
+    return TensorBundleFrame(
+        request_id=str(uuid.UUID(bytes=req_uuid_bytes)),
+        stage_kind=stage_kind,
+        step_index=step_index,
+        total_steps=total_steps,
+        current_layer=current_layer,
+        total_layers=total_layers,
+        origin_ip=resolved_origin_ip,
+        origin_port=origin_port,
+        origin_peer_id=resolved_peer_id,
+        is_response=is_response,
+        tensors=reconstructed,
+        metadata=metadata_obj,
+        compressed=(codec != CompressionCodec.NONE),
+        wire_bytes=len(frame_bytes),
     )

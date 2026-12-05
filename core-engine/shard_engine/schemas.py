@@ -511,6 +511,9 @@ class NodeStatusResponse(BaseModel):
     room_total_shared_ram_gb: float = 0.0
     p2p_rtt_ms: float | None = None
     p2p_throughput_mbps: float | None = None
+    media_stage_label: str | None = None
+    media_stages: list[str] = Field(default_factory=list)
+    compute_tier: Literal["cuda", "mps", "cpu"] | None = None
     active_p2p_transport: Literal[
         "solo",
         "lan_direct",

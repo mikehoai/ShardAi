@@ -279,18 +279,21 @@ class ShardModelRunner:
         elif self._native_handle is None and detected_media is not None:
             self.media_kind = detected_media
             self._is_media_model = True
-            if self.is_head_node:
-                self._media_generator = UniversalMediaGenerator(
-                    model_id=self.model_id,
-                    model_path=self.model_path,
-                    media_kind=detected_media,
-                    max_ram_mb=self.max_ram_mb,
-                )
+            self._media_generator = UniversalMediaGenerator(
+                model_id=self.model_id,
+                model_path=self.model_path,
+                media_kind=detected_media,
+                max_ram_mb=self.max_ram_mb,
+                shard_layer_start=self.shard_layer_start,
+                shard_layer_end=self.shard_layer_end,
+                total_layers=self.total_layers,
+            )
             logger.info(
-                "Initialized universal %s generation runner for %s (role=%s, layers=%d..%d/%d)",
+                "Initialized universal %s generation runner for %s (role=%s, stage=%s, layers=%d..%d/%d)",
                 detected_media,
                 self.model_id,
                 "HEAD" if self.is_head_node else "WORKER",
+                self._media_generator.media_assignment.display_label,
                 self.shard_layer_start,
                 self.shard_layer_end,
                 self.total_layers,
@@ -347,6 +350,27 @@ class ShardModelRunner:
     def is_media_model(self) -> bool:
         """Return True when this runner hosts a generative Image or Video Diffusion/DiT model."""
         return self._is_media_model
+
+    @property
+    def media_stage_label(self) -> str | None:
+        """Return the active distributed Diffusion stage label, or None for LLM models."""
+        if self._media_generator is None:
+            return None
+        return self._media_generator.media_assignment.display_label
+
+    @property
+    def media_stages(self) -> list[str]:
+        """Return the ordered list of Diffusion stage keys owned by this node."""
+        if self._media_generator is None:
+            return []
+        return list(self._media_generator.media_assignment.stages)
+
+    @property
+    def media_assignment(self) -> Any:
+        """Return the resolved `NodeMediaAssignment` for this node, if any."""
+        if self._media_generator is None:
+            return None
+        return self._media_generator.media_assignment
 
     @property
     def has_native_llama(self) -> bool:
@@ -1032,6 +1056,43 @@ class ShardModelRunner:
             stop_event=stop_event,
             on_step=on_step,
         )
+
+    def run_media_text_encode(self, **kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Execute distributed `text_encode` stage on the Head node's media generator."""
+        if self._media_generator is None:
+            raise RuntimeError(f"Model '{self.model_id}' has no initialized media generator.")
+        return self._media_generator.run_text_encode_stage(**kwargs)
+
+    def run_media_denoise(
+        self,
+        conditioning_tensors: dict[str, Any],
+        metadata: dict[str, Any],
+        **kwargs: Any,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Execute distributed `denoise` stage (local or DiT-sharded) on this node."""
+        if self._media_generator is None:
+            raise RuntimeError(f"Model '{self.model_id}' has no initialized media generator.")
+        return self._media_generator.run_denoise_stage(conditioning_tensors, metadata, **kwargs)
+
+    def run_media_dit_shard(
+        self,
+        tensors: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Execute a partial DiT block slice on a middle/tail denoiser worker peer."""
+        if self._media_generator is None:
+            raise RuntimeError(f"Model '{self.model_id}' has no initialized media generator.")
+        return self._media_generator.run_denoise_step_shard(tensors, metadata)
+
+    def run_media_vae_decode(
+        self,
+        latent_tensors: dict[str, Any],
+        metadata: dict[str, Any],
+    ) -> GeneratedMediaArtifact:
+        """Execute distributed `vae_decode` stage on the Tail VAE node."""
+        if self._media_generator is None:
+            raise RuntimeError(f"Model '{self.model_id}' has no initialized media generator.")
+        return self._media_generator.run_vae_decode_stage(latent_tensors, metadata)
 
     def embed_tokens_to_raw_tensor(self, token_ids: list[int]) -> tuple[bytes, tuple[int, int]]:
         """Project input token IDs into an initial contiguous float32 tensor buffer."""

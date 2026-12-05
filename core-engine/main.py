@@ -41,6 +41,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 import httpx
+import numpy as np
 from pydantic import ValidationError
 from starlette.background import BackgroundTask
 from starlette.responses import ContentStream
@@ -71,12 +72,14 @@ from models.downloader import (
 )
 from models.media_generator import (
     MAX_INLINE_P2P_MEDIA_BYTES,
+    GeneratedMediaArtifact,
     detect_generative_media_kind,
     format_generated_media_markdown,
     get_media_output_dir,
     prune_media_directory,
     resolve_safe_media_file,
 )
+from models.media_graph import detect_local_compute_tier
 from models.shard_runner import ShardModelRunner, messages_contain_image
 from models.vision_projector import extract_image_urls_and_template_messages
 from p2p.discovery import ZEROCONF_AVAILABLE, is_zeroconf_enabled, zeroconf_discovery
@@ -105,11 +108,13 @@ from p2p.serializer import (
     InferenceErrorFrame,
     InferenceHeartbeatFrame,
     InferenceRequestFrame,
+    TensorBundleFrame,
     serialize_activation_tensor,
     serialize_decoded_token,
     serialize_inference_error,
     serialize_inference_heartbeat,
     serialize_inference_request,
+    serialize_tensor_bundle,
 )
 from p2p.transport import (
     PeerUnreachableError,
@@ -1019,6 +1024,10 @@ class LocalNodeRuntime:
                 DecodedTokenFrame | InferenceErrorFrame | InferenceHeartbeatFrame
             ],
         ] = {}
+        self.pending_tensor_bundle_queues: dict[
+            str, asyncio.Queue[TensorBundleFrame | InferenceErrorFrame]
+        ] = {}
+        self._compute_tier_cache: str | None = None
         self._proxied_inference_tasks: set[asyncio.Task[None]] = set()
         self.active_request_steps: dict[str, int] = {}
         self.single_peer_token_timeout_seconds: float = float(
@@ -1228,12 +1237,14 @@ class LocalNodeRuntime:
         if not covering:
             covering = [p for p in self.peers if p.shard_layer_start > completed_layer]
 
-        # Prioritize role == "primary" (0) over role == "backup" (1)
+        # Prioritize role == "primary" (0) over role == "backup" (1), then break ties
+        # by hardware available VRAM/unified memory descending.
         covering.sort(
             key=lambda p: (
                 0 if p.role == PeerRole.PRIMARY else 1,
                 p.shard_layer_start,
                 -p.shard_layer_end,
+                -float(getattr(p, "available_vram_mb", 0) or 0),
             )
         )
         return covering
@@ -1264,6 +1275,613 @@ class LocalNodeRuntime:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._proxied_inference_tasks.clear()
         self.pending_proxy_queues.clear()
+        self.pending_tensor_bundle_queues.clear()
+
+    def _resolve_cached_compute_tier(self) -> Literal["cuda", "mps", "cpu"]:
+        """Return the cached local hardware tier (`cuda`, `mps`, or `cpu`)."""
+        if self._compute_tier_cache is None:
+            tier, _ = detect_local_compute_tier()
+            self._compute_tier_cache = tier
+        return self._compute_tier_cache  # type: ignore[return-value]
+
+    async def _is_authorized_registered_sender(self) -> bool:
+        """Verify the active P2P transport sender belongs to a registered cluster peer."""
+        try:
+            self._resolve_authenticated_sender_peers()
+            return True
+        except RuntimeError:
+            self._sync_lan_peers_from_zeroconf_cache()
+            try:
+                self._resolve_authenticated_sender_peers()
+                return True
+            except RuntimeError:
+                if (
+                    self._get_authenticated_peer_id() is not None
+                    or self.network_status == NetworkStatus.ONLINE
+                ):
+                    await self._refresh_peers_on_demand_for_auth()
+                    try:
+                        self._resolve_authenticated_sender_peers()
+                        return True
+                    except RuntimeError:
+                        return False
+                return False
+
+    async def _send_tensor_bundle_error_back(
+        self,
+        *,
+        origin_ip: str,
+        origin_port: int,
+        request_id: str,
+        detail: str,
+        origin_peer_id: str | None = None,
+        status_code: int = 502,
+    ) -> None:
+        """Best-effort send a terminal inference error frame back to the bundle requester."""
+        try:
+            err_bytes = serialize_inference_error(
+                request_id=request_id,
+                status_code=status_code,
+                detail=detail[:2000],
+            )
+            await self._send_to_endpoint(
+                ip=origin_ip,
+                port=origin_port,
+                frame=err_bytes,
+                timeout_seconds=10.0,
+                target_peer_id=origin_peer_id,
+            )
+        except Exception as send_exc:
+            logger.debug(
+                "Could not deliver tensor bundle error for %s to %s:%d: %s",
+                request_id,
+                origin_ip,
+                origin_port,
+                send_exc,
+            )
+
+    def _has_downstream_dit_peer(self) -> bool:
+        """Return True if another downstream peer owns remaining DiT blocks after our shard."""
+        if self.model_runner is None:
+            return False
+        assignment = getattr(self.model_runner, "media_assignment", None)
+        if assignment is None or assignment.denoise_block_range is None:
+            return False
+        denoise_seg = next(
+            (s for s in assignment.graph.segments if s.stage_kind == "denoise"),
+            None,
+        )
+        if denoise_seg is None or denoise_seg.total_blocks <= 0:
+            return False
+        if assignment.denoise_block_range[1] >= (denoise_seg.total_blocks - 1):
+            return False
+        next_peer = self.find_next_hop_peer(self.shard_layer_end)
+        return (
+            next_peer is not None
+            and next_peer.shard_layer_start <= denoise_seg.layer_end
+        )
+
+    def _build_remote_dit_hop_callback(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        timeout_seconds: float = 180.0,
+    ) -> Callable[[dict[str, np.ndarray], dict[str, Any], int, int], dict[str, np.ndarray]] | None:
+        """Create a synchronous DiT-hop bridge for worker threads when DiT blocks are split."""
+        if not self._has_downstream_dit_peer():
+            return None
+
+        def _hop(
+            tensors: dict[str, np.ndarray],
+            metadata: dict[str, Any],
+            step_index: int,
+            total_steps: int,
+        ) -> dict[str, np.ndarray]:
+            fut = asyncio.run_coroutine_threadsafe(
+                self._send_dit_hop_and_wait(
+                    step_index=step_index,
+                    total_steps=total_steps,
+                    tensors=tensors,
+                    metadata=metadata,
+                    completed_layer=self.shard_layer_end,
+                    timeout_seconds=timeout_seconds,
+                ),
+                loop,
+            )
+            return fut.result(timeout=timeout_seconds + 5.0)
+
+        return _hop
+
+    async def _send_dit_hop_and_wait(
+        self,
+        *,
+        step_index: int,
+        total_steps: int,
+        tensors: dict[str, np.ndarray],
+        metadata: dict[str, Any],
+        completed_layer: int,
+        timeout_seconds: float = 180.0,
+    ) -> dict[str, np.ndarray]:
+        """Forward intermediate DiT block states downstream and await `dit_block_out`."""
+        hop_request_id = str(uuid.uuid4())
+        resp_queue: asyncio.Queue[TensorBundleFrame | InferenceErrorFrame] = asyncio.Queue(
+            maxsize=4
+        )
+        self.pending_tensor_bundle_queues[hop_request_id] = resp_queue
+        try:
+            candidates = self.find_candidate_peers_for_next_layer(completed_layer)
+            if not candidates:
+                raise RuntimeError(
+                    f"No downstream DiT peer available after layer {completed_layer}."
+                )
+            origin_ip = _resolve_advertise_ip(
+                candidates[0].ip_address,
+                candidates[0].port,
+                public_ip=self.public_ip,
+            )
+            origin_port = self.p2p_listen_port or 49152
+            hop_bytes = serialize_tensor_bundle(
+                request_id=hop_request_id,
+                stage_kind="dit_block_hop",
+                tensors=tensors,
+                origin_ip=origin_ip,
+                origin_port=origin_port,
+                current_layer=completed_layer,
+                total_layers=self.total_layers,
+                step_index=step_index,
+                total_steps=max(1, total_steps),
+                metadata=metadata,
+                origin_peer_id=self.node_id,
+                is_response=False,
+                use_bfloat16_wire=True,
+                force_compression=True,
+            )
+            await self.send_with_failover(
+                completed_layer=completed_layer,
+                frame_bytes=hop_bytes,
+                timeout_seconds=min(60.0, timeout_seconds),
+            )
+            reply = await asyncio.wait_for(resp_queue.get(), timeout=timeout_seconds)
+            if isinstance(reply, InferenceErrorFrame):
+                raise RuntimeError(f"Downstream DiT peer failed: {reply.detail}")
+            return reply.tensors
+        finally:
+            self.pending_tensor_bundle_queues.pop(hop_request_id, None)
+
+    async def handle_incoming_tensor_bundle(self, frame: TensorBundleFrame) -> None:
+        """Process an incoming `PacketType.TENSOR_BUNDLE` stage payload or response."""
+        if frame.is_response:
+            if not await self._is_authorized_registered_sender():
+                raise RuntimeError(
+                    f"Rejected TENSOR_BUNDLE response {frame.request_id} from unauthorized peer."
+                )
+            resp_queue = self.pending_tensor_bundle_queues.get(frame.request_id)
+            if resp_queue is None:
+                logger.debug(
+                    "Dropping TENSOR_BUNDLE response (%s) for inactive request %s.",
+                    frame.stage_kind,
+                    frame.request_id,
+                )
+                return
+            if not resp_queue.full():
+                resp_queue.put_nowait(frame)
+            return
+
+        if self.model_runner is None or self.state != NodeState.RUNNING:
+            raise RuntimeError(
+                "Node is not RUNNING and cannot process incoming TENSOR_BUNDLE stages."
+            )
+
+        if frame.stage_kind == "dit_block_hop":
+            authorized = await self._is_authorized_registered_sender()
+        else:
+            authorized = self._is_authorized_activation_origin(
+                frame.origin_ip,
+                frame.origin_port,
+                origin_peer_id=frame.origin_peer_id,
+            )
+            if not authorized:
+                self._sync_lan_peers_from_zeroconf_cache()
+                authorized = self._is_authorized_activation_origin(
+                    frame.origin_ip,
+                    frame.origin_port,
+                    origin_peer_id=frame.origin_peer_id,
+                )
+                if not authorized and (
+                    self._get_authenticated_peer_id() is not None
+                    or self.network_status == NetworkStatus.ONLINE
+                ):
+                    await self._refresh_peers_on_demand_for_auth()
+                    authorized = self._is_authorized_activation_origin(
+                        frame.origin_ip,
+                        frame.origin_port,
+                        origin_peer_id=frame.origin_peer_id,
+                    )
+
+        if not authorized:
+            logger.warning(
+                "Rejecting TENSOR_BUNDLE (%s) from unauthorized origin %s:%d (peer=%s).",
+                frame.stage_kind,
+                frame.origin_ip,
+                frame.origin_port,
+                frame.origin_peer_id,
+            )
+            raise RuntimeError(
+                f"Rejected TENSOR_BUNDLE from unauthorized origin {frame.origin_ip}:{frame.origin_port}."
+            )
+
+        loop = asyncio.get_running_loop()
+        media_stages = set(getattr(self.model_runner, "media_stages", []) or [])
+        try:
+            if frame.stage_kind == "text_encode_out":
+                if "denoise" not in media_stages:
+                    raise RuntimeError(
+                        f"Node at layers {self.shard_layer_start}..{self.shard_layer_end} "
+                        f"does not host 'denoise' stage for 'text_encode_out'."
+                    )
+                hop_cb = self._build_remote_dit_hop_callback(loop)
+                async with self.get_compute_lock():
+                    latents_tensors, denoise_meta = await asyncio.to_thread(
+                        self.model_runner.run_media_denoise,
+                        frame.tensors,
+                        frame.metadata,
+                        remote_block_hop=hop_cb,
+                    )
+                    artifact: GeneratedMediaArtifact | None = None
+                    if "vae_decode" in media_stages:
+                        artifact = await asyncio.to_thread(
+                            self.model_runner.run_media_vae_decode,
+                            latents_tensors,
+                            denoise_meta,
+                        )
+                if artifact is not None:
+                    raw_bytes, _ = _read_bounded_p2p_media_bytes(artifact.file_path)
+                    resp_bytes = serialize_tensor_bundle(
+                        request_id=frame.request_id,
+                        stage_kind="media_artifact",
+                        tensors={"artifact_bytes": np.frombuffer(raw_bytes, dtype=np.uint8)},
+                        origin_ip=frame.origin_ip,
+                        origin_port=frame.origin_port,
+                        current_layer=self.shard_layer_end,
+                        total_layers=self.total_layers,
+                        metadata={
+                            "media_kind": artifact.media_kind,
+                            "mime_type": artifact.mime_type,
+                            "width": artifact.width,
+                            "height": artifact.height,
+                            "num_frames": artifact.num_frames,
+                            "ext": artifact.file_path.suffix.lstrip(".") or "png",
+                        },
+                        origin_peer_id=self.node_id,
+                        is_response=True,
+                        use_bfloat16_wire=False,
+                        force_compression=False,
+                    )
+                    await self._send_to_endpoint(
+                        ip=frame.origin_ip,
+                        port=frame.origin_port,
+                        frame=resp_bytes,
+                        timeout_seconds=30.0,
+                        target_peer_id=frame.origin_peer_id,
+                    )
+                else:
+                    vae_completed_layer = max(self.shard_layer_end, self.total_layers - 2)
+                    fwd_bytes = serialize_tensor_bundle(
+                        request_id=frame.request_id,
+                        stage_kind="vae_decode_in",
+                        tensors=latents_tensors,
+                        origin_ip=frame.origin_ip,
+                        origin_port=frame.origin_port,
+                        current_layer=vae_completed_layer,
+                        total_layers=self.total_layers,
+                        metadata=denoise_meta,
+                        origin_peer_id=frame.origin_peer_id,
+                        is_response=False,
+                        use_bfloat16_wire=True,
+                        force_compression=True,
+                    )
+                    await self.send_with_failover(
+                        completed_layer=vae_completed_layer,
+                        frame_bytes=fwd_bytes,
+                        timeout_seconds=60.0,
+                    )
+                return
+
+            if frame.stage_kind == "dit_block_hop":
+                async with self.get_compute_lock():
+                    out_tensors, out_meta = await asyncio.to_thread(
+                        self.model_runner.run_media_dit_shard,
+                        frame.tensors,
+                        frame.metadata,
+                    )
+                if self._has_downstream_dit_peer():
+                    fwd_bytes = serialize_tensor_bundle(
+                        request_id=frame.request_id,
+                        stage_kind="dit_block_hop",
+                        tensors=out_tensors,
+                        origin_ip=frame.origin_ip,
+                        origin_port=frame.origin_port,
+                        current_layer=self.shard_layer_end,
+                        total_layers=self.total_layers,
+                        step_index=frame.step_index,
+                        total_steps=frame.total_steps,
+                        metadata=out_meta,
+                        origin_peer_id=frame.origin_peer_id,
+                        is_response=False,
+                        use_bfloat16_wire=True,
+                        force_compression=True,
+                    )
+                    await self.send_with_failover(
+                        completed_layer=self.shard_layer_end,
+                        frame_bytes=fwd_bytes,
+                        timeout_seconds=60.0,
+                    )
+                else:
+                    resp_bytes = serialize_tensor_bundle(
+                        request_id=frame.request_id,
+                        stage_kind="dit_block_out",
+                        tensors=out_tensors,
+                        origin_ip=frame.origin_ip,
+                        origin_port=frame.origin_port,
+                        current_layer=self.shard_layer_end,
+                        total_layers=self.total_layers,
+                        step_index=frame.step_index,
+                        total_steps=frame.total_steps,
+                        metadata=out_meta,
+                        origin_peer_id=self.node_id,
+                        is_response=True,
+                        use_bfloat16_wire=True,
+                        force_compression=True,
+                    )
+                    await self._send_to_endpoint(
+                        ip=frame.origin_ip,
+                        port=frame.origin_port,
+                        frame=resp_bytes,
+                        timeout_seconds=60.0,
+                        target_peer_id=frame.origin_peer_id,
+                    )
+                return
+
+            if frame.stage_kind == "vae_decode_in":
+                async with self.get_compute_lock():
+                    artifact = await asyncio.to_thread(
+                        self.model_runner.run_media_vae_decode,
+                        frame.tensors,
+                        frame.metadata,
+                    )
+                raw_bytes, _ = _read_bounded_p2p_media_bytes(artifact.file_path)
+                resp_bytes = serialize_tensor_bundle(
+                    request_id=frame.request_id,
+                    stage_kind="media_artifact",
+                    tensors={"artifact_bytes": np.frombuffer(raw_bytes, dtype=np.uint8)},
+                    origin_ip=frame.origin_ip,
+                    origin_port=frame.origin_port,
+                    current_layer=self.shard_layer_end,
+                    total_layers=self.total_layers,
+                    metadata={
+                        "media_kind": artifact.media_kind,
+                        "mime_type": artifact.mime_type,
+                        "width": artifact.width,
+                        "height": artifact.height,
+                        "num_frames": artifact.num_frames,
+                        "ext": artifact.file_path.suffix.lstrip(".") or "png",
+                    },
+                    origin_peer_id=self.node_id,
+                    is_response=True,
+                    use_bfloat16_wire=False,
+                    force_compression=False,
+                )
+                await self._send_to_endpoint(
+                    ip=frame.origin_ip,
+                    port=frame.origin_port,
+                    frame=resp_bytes,
+                    timeout_seconds=30.0,
+                    target_peer_id=frame.origin_peer_id,
+                )
+                return
+
+            raise RuntimeError(f"Unsupported TENSOR_BUNDLE stage_kind: {frame.stage_kind}")
+        except Exception as exc:
+            await self._send_tensor_bundle_error_back(
+                origin_ip=frame.origin_ip,
+                origin_port=frame.origin_port,
+                request_id=frame.request_id,
+                detail=str(exc),
+                origin_peer_id=frame.origin_peer_id,
+            )
+            raise
+
+    async def _execute_distributed_media_generation(
+        self,
+        *,
+        request_id: str,
+        prompt: str,
+        negative_prompt: str | None = None,
+        input_image_urls: list[str] | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        num_inference_steps: int | None = None,
+        num_frames: int | None = None,
+        guidance_scale: float | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> GeneratedMediaArtifact:
+        """Run distributed multi-peer media generation or single-node fallback if Head owns all stages."""
+        assert self.model_runner is not None
+        media_stages = set(getattr(self.model_runner, "media_stages", []) or [])
+        next_peer = self.find_next_hop_peer(self.shard_layer_end)
+        owns_all_stages = (
+            {"text_encode", "denoise", "vae_decode"}.issubset(media_stages)
+            or next_peer is None
+            or self.shard_layer_end >= (self.total_layers - 1)
+            or not getattr(self.model_runner, "is_real_model", False)
+            or "generate_media" in getattr(self.model_runner, "__dict__", {})
+            or bool(input_image_urls)
+        )
+        if owns_all_stages:
+            async with self.get_compute_lock():
+                return await asyncio.to_thread(
+                    self.model_runner.generate_media,
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
+                    input_image_urls=input_image_urls,
+                    width=width,
+                    height=height,
+                    num_inference_steps=num_inference_steps,
+                    num_frames=num_frames,
+                    guidance_scale=guidance_scale,
+                    stop_event=stop_event,
+                )
+
+        bundle_request_id = request_id
+        try:
+            uuid.UUID(bundle_request_id)
+        except ValueError:
+            bundle_request_id = str(uuid.uuid4())
+
+        resp_queue: asyncio.Queue[TensorBundleFrame | InferenceErrorFrame] = asyncio.Queue(
+            maxsize=4
+        )
+        self.pending_tensor_bundle_queues[bundle_request_id] = resp_queue
+        loop = asyncio.get_running_loop()
+        origin_port = self.p2p_listen_port or 49152
+        try:
+            async with self.get_compute_lock():
+                cond_tensors, te_meta = await asyncio.to_thread(
+                    self.model_runner.run_media_text_encode,
+                    prompt=prompt,
+                    negative_prompt=negative_prompt,
+                    input_image_urls=input_image_urls,
+                    width=width,
+                    height=height,
+                    num_inference_steps=num_inference_steps,
+                    num_frames=num_frames,
+                    guidance_scale=guidance_scale,
+                )
+                if "denoise" in media_stages:
+                    hop_cb = self._build_remote_dit_hop_callback(loop)
+                    latents_tensors, denoise_meta = await asyncio.to_thread(
+                        self.model_runner.run_media_denoise,
+                        cond_tensors,
+                        te_meta,
+                        remote_block_hop=hop_cb,
+                        stop_event=stop_event,
+                    )
+                    if "vae_decode" in media_stages:
+                        return await asyncio.to_thread(
+                            self.model_runner.run_media_vae_decode,
+                            latents_tensors,
+                            denoise_meta,
+                        )
+                    vae_completed_layer = max(self.shard_layer_end, self.total_layers - 2)
+                    vae_candidates = self.find_candidate_peers_for_next_layer(
+                        vae_completed_layer
+                    )
+                    if not vae_candidates:
+                        raise RuntimeError("No downstream peer available for 'vae_decode' stage.")
+                    origin_ip = _resolve_advertise_ip(
+                        vae_candidates[0].ip_address,
+                        vae_candidates[0].port,
+                        public_ip=self.public_ip,
+                    )
+                    fwd_bytes = serialize_tensor_bundle(
+                        request_id=bundle_request_id,
+                        stage_kind="vae_decode_in",
+                        tensors=latents_tensors,
+                        origin_ip=origin_ip,
+                        origin_port=origin_port,
+                        current_layer=vae_completed_layer,
+                        total_layers=self.total_layers,
+                        metadata=denoise_meta,
+                        origin_peer_id=self.node_id,
+                        is_response=False,
+                        use_bfloat16_wire=True,
+                        force_compression=True,
+                    )
+                    await self.send_with_failover(
+                        completed_layer=vae_completed_layer,
+                        frame_bytes=fwd_bytes,
+                        timeout_seconds=60.0,
+                    )
+                else:
+                    assignment = getattr(self.model_runner, "media_assignment", None)
+                    denoise_seg = (
+                        next(
+                            (
+                                s
+                                for s in assignment.graph.segments
+                                if s.stage_kind == "denoise"
+                            ),
+                            None,
+                        )
+                        if assignment is not None
+                        else None
+                    )
+                    denoise_completed_layer = (
+                        max(self.shard_layer_end, denoise_seg.layer_start - 1)
+                        if denoise_seg is not None
+                        else self.shard_layer_end
+                    )
+                    te_candidates = self.find_candidate_peers_for_next_layer(
+                        denoise_completed_layer
+                    )
+                    if not te_candidates:
+                        raise RuntimeError("No downstream peer available for 'denoise' stage.")
+                    origin_ip = _resolve_advertise_ip(
+                        te_candidates[0].ip_address,
+                        te_candidates[0].port,
+                        public_ip=self.public_ip,
+                    )
+                    fwd_bytes = serialize_tensor_bundle(
+                        request_id=bundle_request_id,
+                        stage_kind="text_encode_out",
+                        tensors=cond_tensors,
+                        origin_ip=origin_ip,
+                        origin_port=origin_port,
+                        current_layer=denoise_completed_layer,
+                        total_layers=self.total_layers,
+                        metadata=te_meta,
+                        origin_peer_id=self.node_id,
+                        is_response=False,
+                        use_bfloat16_wire=True,
+                        force_compression=True,
+                    )
+                    await self.send_with_failover(
+                        completed_layer=denoise_completed_layer,
+                        frame_bytes=fwd_bytes,
+                        timeout_seconds=60.0,
+                    )
+
+            media_timeout = float(os.getenv("SHARDAI_MEDIA_STAGE_TIMEOUT_SECONDS", "600.0"))
+            reply = await asyncio.wait_for(resp_queue.get(), timeout=media_timeout)
+            if isinstance(reply, InferenceErrorFrame):
+                raise RuntimeError(f"Distributed media peer error: {reply.detail}")
+            if "artifact_bytes" not in reply.tensors:
+                raise RuntimeError("Media artifact response did not contain 'artifact_bytes'.")
+
+            raw_bytes = np.asarray(reply.tensors["artifact_bytes"], dtype=np.uint8).tobytes()
+            meta = reply.metadata or {}
+            raw_ext = str(meta.get("ext") or "png").strip().lower().lstrip(".")
+            safe_ext = raw_ext if raw_ext in {"png", "jpg", "jpeg", "webp", "mp4", "webm"} else "png"
+            media_dir = get_media_output_dir()
+            media_dir.mkdir(parents=True, exist_ok=True)
+            stem = f"gen_{secrets.token_hex(16)}"
+            out_path = media_dir / f"{stem}.{safe_ext}"
+            out_path.write_bytes(raw_bytes)
+            prune_media_directory(media_dir)
+            media_kind = str(meta.get("media_kind", "image"))
+            if media_kind not in {"image", "video"}:
+                media_kind = "image"
+            return GeneratedMediaArtifact(
+                media_id=stem,
+                filename=out_path.name,
+                media_kind=media_kind,  # type: ignore[arg-type]
+                mime_type=str(meta.get("mime_type", "image/png")),
+                file_path=out_path,
+                width=int(meta.get("width", 512)),
+                height=int(meta.get("height", 512)),
+                num_frames=int(meta.get("num_frames", 1)),
+            )
+        finally:
+            self.pending_tensor_bundle_queues.pop(bundle_request_id, None)
 
     def _prune_failover_state(self, now: float | None = None) -> None:
         """Expire old failover quarantine/promotion entries and enforce bounded map size."""
@@ -1686,6 +2304,7 @@ class LocalNodeRuntime:
                 on_inference_request=self.handle_incoming_inference_request,
                 on_inference_error=self.handle_incoming_inference_error,
                 on_inference_heartbeat=self.handle_incoming_inference_heartbeat,
+                on_tensor_bundle=self.handle_incoming_tensor_bundle,
             )
         finally:
             current_relay_source.reset(token)
@@ -1721,6 +2340,7 @@ class LocalNodeRuntime:
                 on_inference_request=self.handle_incoming_inference_request,
                 on_inference_error=self.handle_incoming_inference_error,
                 on_inference_heartbeat=self.handle_incoming_inference_heartbeat,
+                on_tensor_bundle=self.handle_incoming_tensor_bundle,
             )
         finally:
             current_quic_peer_id.reset(token)
@@ -2475,7 +3095,13 @@ class LocalNodeRuntime:
     async def handle_incoming_inference_error(
         self, error_frame: InferenceErrorFrame
     ) -> None:
-        """Callback triggered on a proxying non-Head node when the Head Node returns an error."""
+        """Callback triggered when a downstream/Head peer returns a terminal inference error."""
+        bundle_queue = self.pending_tensor_bundle_queues.get(error_frame.request_id)
+        if bundle_queue is not None:
+            self._resolve_authenticated_sender_peers()
+            if not bundle_queue.full():
+                bundle_queue.put_nowait(error_frame)
+            return
         self._require_head_sender_peer("inference error", error_frame.request_id)
         proxy_queue = self.pending_proxy_queues.get(error_frame.request_id)
         if proxy_queue is None:
@@ -3359,19 +3985,19 @@ class LocalNodeRuntime:
                     for item_idx in range(count):
                         if stop_event is not None and stop_event.is_set():
                             return
-                        async with self.get_compute_lock():
-                            artifact = await asyncio.to_thread(
-                                self.model_runner.generate_media,
-                                prompt=prompt,
-                                negative_prompt=negative_prompt,
-                                input_image_urls=ref_image_urls or None,
-                                width=width,
-                                height=height,
-                                num_inference_steps=steps,
-                                num_frames=num_frames,
-                                guidance_scale=guidance_scale,
-                                stop_event=stop_event,
-                            )
+                        item_req_id = request_id if item_idx == 0 else str(uuid.uuid4())
+                        artifact = await self._execute_distributed_media_generation(
+                            request_id=item_req_id,
+                            prompt=prompt,
+                            negative_prompt=negative_prompt,
+                            input_image_urls=ref_image_urls or None,
+                            width=width,
+                            height=height,
+                            num_inference_steps=steps,
+                            num_frames=num_frames,
+                            guidance_scale=guidance_scale,
+                            stop_event=stop_event,
+                        )
                         raw_bytes, file_size = _read_bounded_p2p_media_bytes(
                             artifact.file_path
                         )
@@ -3416,13 +4042,12 @@ class LocalNodeRuntime:
                         step_idx += 1
                     return
 
-                async with self.get_compute_lock():
-                    artifact = await asyncio.to_thread(
-                        self.model_runner.generate_media,
-                        prompt=prompt,
-                        input_image_urls=ref_image_urls or None,
-                        stop_event=stop_event,
-                    )
+                artifact = await self._execute_distributed_media_generation(
+                    request_id=request_id,
+                    prompt=prompt,
+                    input_image_urls=ref_image_urls or None,
+                    stop_event=stop_event,
+                )
                 if _is_proxied_request:
                     raw_bytes, file_size = _read_bounded_p2p_media_bytes(
                         artifact.file_path
@@ -3707,6 +4332,7 @@ class LocalNodeRuntime:
                     on_inference_request=self.handle_incoming_inference_request,
                     on_inference_error=self.handle_incoming_inference_error,
                     on_inference_heartbeat=self.handle_incoming_inference_heartbeat,
+                    on_tensor_bundle=self.handle_incoming_tensor_bundle,
                     authorize_peer_ip=self._is_authorized_tcp_peer_ip,
                 )
                 self.p2p_bind_host = bind_host
@@ -4188,6 +4814,21 @@ class LocalNodeRuntime:
             p2p_rtt_ms=self.last_p2p_rtt_ms if is_running else None,
             p2p_throughput_mbps=self.p2p_throughput_mbps if is_running else None,
             active_p2p_transport=self._resolve_active_p2p_transport(),
+            media_stage_label=(
+                getattr(self.model_runner, "media_stage_label", None)
+                if (is_running and self.model_runner is not None)
+                else None
+            ),
+            media_stages=(
+                list(getattr(self.model_runner, "media_stages", []) or [])
+                if (is_running and self.model_runner is not None)
+                else []
+            ),
+            compute_tier=(
+                self._resolve_cached_compute_tier()
+                if is_running
+                else None
+            ),
             message=message,
         )
 

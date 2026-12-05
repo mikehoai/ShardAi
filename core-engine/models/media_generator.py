@@ -33,6 +33,13 @@ import numpy as np
 import torch  # type: ignore[import-not-found]
 
 from models.downloader import get_shardai_home, is_offline_mode
+from models.media_graph import (
+    MediaExecutionGraph,
+    NodeMediaAssignment,
+    build_media_execution_graph,
+    resolve_node_media_assignment,
+)
+from models.media_sharding import ShardedDiTModule, ShardedTextEncoderModule
 from models.torch_compat import install_torch_numpy_ufuncs_compat_hook
 from models.vision_projector import decode_safe_image_data_url
 
@@ -932,14 +939,37 @@ class UniversalMediaGenerator:
         media_kind: MediaKind,
         max_ram_mb: int = 8192,
         media_dir: Path | None = None,
+        shard_layer_start: int = 0,
+        shard_layer_end: int | None = None,
+        total_layers: int = 32,
     ) -> None:
         self.model_id: str = model_id
         self.model_path: Path | None = Path(model_path) if model_path is not None else None
         self.media_kind: MediaKind = media_kind
         self.max_ram_mb: int = max_ram_mb
         self.media_dir: Path = get_media_output_dir(media_dir)
+        self.shard_layer_start: int = max(0, int(shard_layer_start))
+        self.total_layers: int = max(3, int(total_layers))
+        self.shard_layer_end: int = (
+            max(self.shard_layer_start, min(self.total_layers - 1, int(shard_layer_end)))
+            if shard_layer_end is not None
+            else (self.total_layers - 1)
+        )
+        self.media_graph: MediaExecutionGraph = build_media_execution_graph(
+            model_id=model_id,
+            model_path=self.model_path,
+            total_layers_hint=self.total_layers,
+        )
+        self.media_assignment: NodeMediaAssignment = resolve_node_media_assignment(
+            self.media_graph,
+            shard_layer_start=self.shard_layer_start,
+            shard_layer_end=self.shard_layer_end,
+        )
         self._lock: threading.Lock = threading.Lock()
         self._pipe: Any | None = None
+        self._te_components: dict[str, Any] | None = None
+        self._denoise_components: dict[str, Any] | None = None
+        self._vae_components: dict[str, Any] | None = None
         self._loaded_mode_has_image: bool | None = None
         self._loaded_family: str | None = None
         self._loaded_companion_repo: str | None = None
@@ -1605,7 +1635,514 @@ class UniversalMediaGenerator:
                 num_frames=n_f,
             )
 
+    def _resolve_stage_repo_and_gguf(self) -> tuple[Path | None, str, str, dict[str, Any]]:
+        """Resolve `(gguf_path_or_none, component_repo_or_dir, family, model_index_json)`."""
+        effective_path = self.model_path
+        if effective_path is not None and effective_path.is_dir():
+            nested_weight = _find_primary_weight_file_in_dir(effective_path)
+            if nested_weight is not None:
+                effective_path = nested_weight
+
+        gguf_path: Path | None = (
+            effective_path
+            if (effective_path is not None and effective_path.is_file() and effective_path.suffix.lower() == ".gguf")
+            else None
+        )
+        family = self.media_graph.family
+        if gguf_path is not None:
+            _k, hdr_family, hdr_repo = _infer_gguf_media_family_from_header(gguf_path)
+            if hdr_family:
+                family = hdr_family
+            comp_repo = _resolve_companion_diffusers_repo(
+                family=family,
+                model_id=self.model_id,
+                model_path=gguf_path,
+                header_base_repo=hdr_repo,
+                has_input_image=False,
+            )
+        elif effective_path is not None and effective_path.is_dir():
+            comp_repo = str(effective_path)
+        else:
+            comp_repo = self.model_id
+
+        model_index: dict[str, Any] = {}
+        repo_dir = Path(comp_repo)
+        if repo_dir.is_dir() and (repo_dir / "model_index.json").is_file():
+            try:
+                model_index = json.loads((repo_dir / "model_index.json").read_text(encoding="utf-8"))
+            except Exception:
+                model_index = {}
+        elif not is_offline_mode():
+            try:
+                from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+                idx_file = hf_hub_download(repo_id=comp_repo, filename="model_index.json")
+                model_index = json.loads(Path(idx_file).read_text(encoding="utf-8"))
+            except Exception:
+                model_index = {}
+
+        self._loaded_family = family
+        self._loaded_companion_repo = comp_repo
+        return gguf_path, comp_repo, family, model_index
+
+    def _ensure_text_encoder_stage_loaded(self) -> dict[str, Any]:
+        """Selectively load ONLY Tokenizer + Text Encoder(s) for distributed `text_encode` stage."""
+        if self._te_components is not None:
+            return self._te_components
+
+        device, dtype = _select_diffusion_device_and_dtype()
+        self._device, self._dtype = device, dtype
+        _gguf, comp_repo, family, model_index = self._resolve_stage_repo_and_gguf()
+        local_only = is_offline_mode() or Path(comp_repo).is_dir()
+
+        import transformers  # type: ignore[import-not-found]
+        from transformers import AutoModel, AutoTokenizer  # type: ignore[import-not-found]
+
+        loaded: dict[str, Any] = {"family": family, "repo": comp_repo}
+        for key in ("tokenizer", "tokenizer_2", "text_encoder", "text_encoder_2"):
+            spec = model_index.get(key)
+            if not (isinstance(spec, list) and len(spec) >= 2 and isinstance(spec[1], str)):
+                continue
+            cls_name = spec[1]
+            cls_obj = getattr(transformers, cls_name, None)
+            if key.startswith("tokenizer"):
+                loader = cls_obj if cls_obj is not None else AutoTokenizer
+                loaded[key] = loader.from_pretrained(
+                    comp_repo, subfolder=key, local_files_only=local_only
+                )
+            else:
+                loader = cls_obj if cls_obj is not None else AutoModel
+                model = loader.from_pretrained(
+                    comp_repo,
+                    subfolder=key,
+                    torch_dtype=dtype,
+                    local_files_only=local_only,
+                )
+                model.to(device)
+                model.eval()
+                loaded[key] = model
+
+        self._te_components = loaded
+        return loaded
+
+    def _ensure_denoise_stage_loaded(self) -> dict[str, Any]:
+        """Selectively load ONLY Scheduler + Transformer/UNet (and slice DiT blocks if split)."""
+        if self._denoise_components is not None:
+            return self._denoise_components
+
+        device, dtype = _select_diffusion_device_and_dtype()
+        self._device, self._dtype = device, dtype
+        gguf_path, comp_repo, family, model_index = self._resolve_stage_repo_and_gguf()
+        local_only = is_offline_mode() or Path(comp_repo).is_dir()
+
+        import diffusers  # type: ignore[import-not-found]
+
+        sched_spec = model_index.get("scheduler")
+        scheduler: Any = None
+        if isinstance(sched_spec, list) and len(sched_spec) >= 2 and isinstance(sched_spec[1], str):
+            sched_cls = getattr(diffusers, sched_spec[1], None)
+            if sched_cls is not None:
+                scheduler = sched_cls.from_pretrained(
+                    comp_repo, subfolder="scheduler", local_files_only=local_only
+                )
+
+        comp_key = "unet" if ("unet" in model_index and "transformer" not in model_index) else "transformer"
+        spec = model_index.get(comp_key)
+        comp_cls = (
+            getattr(diffusers, spec[1], None)
+            if (isinstance(spec, list) and len(spec) >= 2 and isinstance(spec[1], str))
+            else None
+        )
+        if comp_cls is None:
+            if family in ("flux2", "flux-2"):
+                comp_cls = getattr(diffusers, "Flux2Transformer2DModel")
+            elif family == "flux":
+                comp_cls = getattr(diffusers, "FluxTransformer2DModel")
+            elif family in ("qwen_image_21", "qwen-image-2.1"):
+                comp_cls = getattr(diffusers, "QwenImage21Transformer2DModel")
+            elif family == "qwen_image":
+                comp_cls = getattr(diffusers, "QwenImageTransformer2DModel")
+            elif family == "sd3":
+                comp_cls = getattr(diffusers, "SD3Transformer2DModel")
+            elif family == "wan":
+                comp_cls = getattr(diffusers, "WanTransformer3DModel")
+            elif family in ("cogvideo", "cogvideox"):
+                comp_cls = getattr(diffusers, "CogVideoXTransformer3DModel")
+
+        model_obj: Any
+        if gguf_path is not None and comp_cls is not None and hasattr(comp_cls, "from_single_file"):
+            from diffusers import GGUFQuantizationConfig  # type: ignore[import-not-found]
+
+            quant_cfg = GGUFQuantizationConfig(compute_dtype=dtype)
+            model_obj = self._load_single_file_transformer(
+                comp_cls, gguf_path, quant_cfg, dtype, comp_repo, subfolder=comp_key
+            )
+        elif comp_cls is not None:
+            model_obj = comp_cls.from_pretrained(
+                comp_repo,
+                subfolder=comp_key,
+                torch_dtype=dtype,
+                local_files_only=local_only,
+            )
+        else:
+            raise RuntimeError(f"Could not resolve denoiser component class for '{self.model_id}'.")
+
+        sharded_dit: ShardedDiTModule | None = None
+        blk_range = self.media_assignment.denoise_block_range
+        dn_seg = next((s for s in self.media_graph.segments if s.stage_kind == "denoise"), None)
+        if (
+            blk_range is not None
+            and dn_seg is not None
+            and dn_seg.total_blocks > 0
+            and (blk_range[0] > 0 or blk_range[1] < (dn_seg.total_blocks - 1))
+        ):
+            is_first = blk_range[0] == 0
+            is_last = blk_range[1] >= (dn_seg.total_blocks - 1)
+            try:
+                sharded_dit = ShardedDiTModule.slice_in_place(
+                    model_obj,
+                    block_start=blk_range[0],
+                    block_end=blk_range[1],
+                    is_first=is_first,
+                    is_last=is_last,
+                )
+            except Exception as slice_exc:
+                logger.debug("Could not slice DiT blocks (%s); using full denoiser.", slice_exc)
+
+        model_obj.to(device)
+        model_obj.eval()
+        self._denoise_components = {
+            "family": family,
+            "scheduler": scheduler,
+            "denoiser": model_obj,
+            "sharded_dit": sharded_dit,
+            "comp_key": comp_key,
+        }
+        return self._denoise_components
+
+    def _ensure_vae_stage_loaded(self) -> dict[str, Any]:
+        """Selectively load ONLY the VAE decoder component for distributed `vae_decode` stage."""
+        if self._vae_components is not None:
+            return self._vae_components
+
+        device, dtype = _select_diffusion_device_and_dtype()
+        self._device, self._dtype = device, dtype
+        _gguf, comp_repo, family, model_index = self._resolve_stage_repo_and_gguf()
+        local_only = is_offline_mode() or Path(comp_repo).is_dir()
+
+        import diffusers  # type: ignore[import-not-found]
+
+        vae_spec = model_index.get("vae")
+        vae_cls = (
+            getattr(diffusers, vae_spec[1], None)
+            if (isinstance(vae_spec, list) and len(vae_spec) >= 2 and isinstance(vae_spec[1], str))
+            else None
+        )
+        if vae_cls is None:
+            vae_cls = getattr(diffusers, "AutoencoderKL")
+        vae = vae_cls.from_pretrained(
+            comp_repo,
+            subfolder="vae",
+            torch_dtype=dtype,
+            local_files_only=local_only,
+        )
+        vae.to(device)
+        vae.eval()
+        enable_tiling = getattr(vae, "enable_tiling", None)
+        if callable(enable_tiling):
+            try:
+                enable_tiling()
+            except Exception:
+                pass
+        self._vae_components = {"family": family, "vae": vae}
+        return self._vae_components
+
+    @staticmethod
+    def _tensors_to_numpy(tensors: dict[str, Any]) -> dict[str, np.ndarray]:
+        out: dict[str, np.ndarray] = {}
+        for k, v in tensors.items():
+            if isinstance(v, np.ndarray):
+                out[k] = v
+            elif isinstance(v, torch.Tensor):
+                t = v.detach().cpu()
+                if t.dtype == torch.bfloat16:
+                    t = t.float()
+                out[k] = np.ascontiguousarray(t.numpy())
+            else:
+                out[k] = np.ascontiguousarray(np.asarray(v))
+        return out
+
+    def _tensors_from_numpy(self, tensors: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
+        out: dict[str, torch.Tensor] = {}
+        for k, arr in tensors.items():
+            t = torch.from_numpy(np.ascontiguousarray(arr)).to(device=self._device)
+            if t.is_floating_point():
+                t = t.to(dtype=self._dtype)
+            out[k] = t
+        return out
+
+    def run_text_encode_stage(
+        self,
+        *,
+        prompt: str,
+        negative_prompt: str | None = None,
+        input_image_urls: list[str] | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        num_inference_steps: int | None = None,
+        num_frames: int | None = None,
+        guidance_scale: float | None = None,
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        """Encode text prompt(s) into compact NumPy embeddings for downstream DENOISE peers."""
+        _ = input_image_urls
+        cleaned_prompt = prompt.strip() or "High quality detailed scene"
+        combined_name = f"{self.model_id} {self.model_path.name if self.model_path else ''}".lower()
+        is_fast_distilled = any(
+            tok in combined_name
+            for tok in ("schnell", "klein", "distilled", "turbo", "lightning", "hyper", "lcm")
+        )
+        default_steps = (4 if is_fast_distilled else 20) if self.media_kind == "image" else (8 if is_fast_distilled else 20)
+        steps = max(1, int(num_inference_steps or default_steps))
+        target_w = int(width or (512 if self.media_kind == "image" else 480))
+        target_h = int(height or (512 if self.media_kind == "image" else 320))
+
+        with self._lock:
+            comps = self._ensure_text_encoder_stage_loaded()
+            tok1 = comps.get("tokenizer")
+            te1 = comps.get("text_encoder")
+            tok2 = comps.get("tokenizer_2")
+            te2 = comps.get("text_encoder_2")
+
+            encoded: dict[str, torch.Tensor] = {}
+            with torch.inference_mode():
+                if tok2 is not None and te2 is not None:
+                    max_len_2 = int(getattr(tok2, "model_max_length", 512) or 512)
+                    max_len_2 = min(max_len_2, 512)
+                    inputs_2 = tok2(
+                        cleaned_prompt,
+                        padding="max_length",
+                        max_length=max_len_2,
+                        truncation=True,
+                        return_tensors="pt",
+                    )
+                    out_2 = te2(inputs_2.input_ids.to(self._device), output_hidden_states=False)
+                    encoded["prompt_embeds"] = out_2[0]
+                    if tok1 is not None and te1 is not None:
+                        inputs_1 = tok1(
+                            cleaned_prompt,
+                            padding="max_length",
+                            max_length=min(int(getattr(tok1, "model_max_length", 77) or 77), 77),
+                            truncation=True,
+                            return_tensors="pt",
+                        )
+                        out_1 = te1(inputs_1.input_ids.to(self._device), output_hidden_states=False)
+                        if hasattr(out_1, "pooler_output") and out_1.pooler_output is not None:
+                            encoded["pooled_prompt_embeds"] = out_1.pooler_output
+                elif tok1 is not None and te1 is not None:
+                    max_len_1 = min(int(getattr(tok1, "model_max_length", 512) or 512), 512)
+                    inputs_1 = tok1(
+                        cleaned_prompt,
+                        padding="max_length",
+                        max_length=max_len_1,
+                        truncation=True,
+                        return_tensors="pt",
+                    )
+                    out_1 = te1(inputs_1.input_ids.to(self._device), output_hidden_states=False)
+                    encoded["prompt_embeds"] = out_1[0]
+                    if hasattr(out_1, "pooler_output") and out_1.pooler_output is not None:
+                        encoded["pooled_prompt_embeds"] = out_1.pooler_output
+                else:
+                    raise RuntimeError(f"No tokenizer/text_encoder loaded for '{self.model_id}'.")
+
+                np_tensors = self._tensors_to_numpy(encoded)
+
+        meta: dict[str, Any] = {
+            "prompt": cleaned_prompt,
+            "negative_prompt": negative_prompt,
+            "width": target_w,
+            "height": target_h,
+            "steps": steps,
+            "num_frames": num_frames or 17,
+            "guidance_scale": float(guidance_scale) if guidance_scale is not None else (0.0 if is_fast_distilled else 4.5),
+            "family": comps.get("family", self.media_graph.family),
+            "media_kind": self.media_kind,
+        }
+        return np_tensors, meta
+
+    def run_denoise_step_shard(
+        self,
+        tensors: dict[str, np.ndarray],
+        metadata: dict[str, Any],
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        """Execute a partial DiT block slice on a middle or tail denoiser peer."""
+        with self._lock:
+            comps = self._ensure_denoise_stage_loaded()
+            sharded_dit: ShardedDiTModule | None = comps.get("sharded_dit")
+            if sharded_dit is None:
+                sharded_dit = ShardedDiTModule.slice_in_place(
+                    comps["denoiser"],
+                    block_start=0,
+                    block_end=0,
+                    is_first=False,
+                    is_last=True,
+                )
+            with torch.inference_mode():
+                torch_in = self._tensors_from_numpy(tensors)
+                torch_out = sharded_dit.forward_shard(torch_in, metadata)
+                return self._tensors_to_numpy(torch_out), dict(metadata)
+
+    def run_denoise_stage(
+        self,
+        conditioning_tensors: dict[str, np.ndarray],
+        metadata: dict[str, Any],
+        *,
+        remote_block_hop: Callable[
+            [dict[str, np.ndarray], dict[str, Any], int, int],
+            dict[str, np.ndarray],
+        ]
+        | None = None,
+        on_step: Callable[[int, int], None] | None = None,
+        stop_event: threading.Event | None = None,
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        """Execute Diffusion scheduler loop locally or across DiT-sharded peers."""
+        width = int(metadata.get("width") or 512)
+        height = int(metadata.get("height") or 512)
+        steps = max(1, int(metadata.get("steps") or 4))
+
+        with self._lock:
+            comps = self._ensure_denoise_stage_loaded()
+            scheduler = comps.get("scheduler")
+            denoiser = comps["denoiser"]
+            sharded_dit: ShardedDiTModule | None = comps.get("sharded_dit")
+            t_cfg = getattr(denoiser, "config", None)
+            in_channels = int(getattr(t_cfg, "in_channels", 16) or 16)
+            lat_h = max(8, height // 8)
+            lat_w = max(8, width // 8)
+
+            torch_cond = self._tensors_from_numpy(conditioning_tensors)
+            prompt_embeds = torch_cond["prompt_embeds"]
+            pooled = torch_cond.get("pooled_prompt_embeds")
+            batch_size = int(prompt_embeds.shape[0])
+
+            latents = torch.randn(
+                (batch_size, in_channels, lat_h, lat_w),
+                device=self._device,
+                dtype=self._dtype,
+            )
+            if scheduler is not None:
+                set_ts_sig = inspect.signature(scheduler.set_timesteps).parameters
+                if "mu" in set_ts_sig:
+                    scheduler.set_timesteps(steps, device=self._device, mu=0.5)
+                else:
+                    scheduler.set_timesteps(steps, device=self._device)
+                timesteps = list(scheduler.timesteps)
+            else:
+                timesteps = [torch.tensor([1000 - int((1000 * i) / steps)], device=self._device) for i in range(steps)]
+
+            is_flux_like = comps.get("family") in ("flux", "flux2", "flux3")
+            with torch.inference_mode():
+                for step_idx, t in enumerate(timesteps):
+                    if stop_event is not None and stop_event.is_set():
+                        raise RuntimeError("Distributed denoising cancelled by user.")
+                    t_batch = t.expand(batch_size) if getattr(t, "ndim", 0) == 0 else t
+                    if sharded_dit is not None and not sharded_dit.is_last:
+                        step_in = {
+                            "hidden_states": latents,
+                            "encoder_hidden_states": prompt_embeds,
+                            "timestep": t_batch,
+                        }
+                        if pooled is not None:
+                            step_in["pooled_projections"] = pooled
+                        partial_out = sharded_dit.forward_shard(step_in, metadata)
+                        if remote_block_hop is None:
+                            raise RuntimeError(
+                                "Partial DiT denoiser shard requires downstream peer callback."
+                            )
+                        tail_np = remote_block_hop(
+                            self._tensors_to_numpy(partial_out),
+                            dict(metadata),
+                            step_idx,
+                            len(timesteps),
+                        )
+                        noise_pred = self._tensors_from_numpy(tail_np)["noise_pred"]
+                    else:
+                        dn_params = inspect.signature(denoiser.forward).parameters
+                        call_kw: dict[str, Any] = {
+                            "hidden_states" if "hidden_states" in dn_params else "sample": latents,
+                            "encoder_hidden_states": prompt_embeds,
+                            "timestep": t_batch / 1000.0 if is_flux_like else t_batch,
+                        }
+                        if "pooled_projections" in dn_params and pooled is not None:
+                            call_kw["pooled_projections"] = pooled
+                        if "return_dict" in dn_params:
+                            call_kw["return_dict"] = False
+                        out = denoiser(**call_kw)
+                        noise_pred = out[0] if isinstance(out, (tuple, list)) else out.sample
+
+                    if scheduler is not None:
+                        latents = scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+                    else:
+                        latents = latents - (noise_pred / float(len(timesteps)))
+
+                    if on_step is not None:
+                        on_step(step_idx + 1, len(timesteps))
+
+            out_np = self._tensors_to_numpy({"latents": latents})
+        out_meta = {**metadata, "steps": len(timesteps)}
+        return out_np, out_meta
+
+    def run_vae_decode_stage(
+        self,
+        latent_tensors: dict[str, np.ndarray],
+        metadata: dict[str, Any],
+    ) -> GeneratedMediaArtifact:
+        """Decode final denoised latents via VAE into a PNG image or MP4 video artifact."""
+        with self._lock:
+            comps = self._ensure_vae_stage_loaded()
+            vae = comps["vae"]
+            latents = self._tensors_from_numpy(latent_tensors)["latents"]
+            scaling = float(getattr(getattr(vae, "config", None), "scaling_factor", 1.0) or 1.0)
+            shift = float(getattr(getattr(vae, "config", None), "shift_factor", 0.0) or 0.0)
+            with torch.inference_mode():
+                scaled = (latents / scaling) + shift
+                decoded = vae.decode(scaled, return_dict=False)[0]
+                if decoded.ndim == 4:
+                    img = ((decoded[0].clamp(-1, 1) + 1.0) / 2.0).permute(1, 2, 0).float().cpu().numpy()
+                    prune_media_directory(self.media_dir)
+                    stem = f"gen_{secrets.token_hex(16)}"
+                    out_path = self.media_dir / f"{stem}.png"
+                    w, h = _save_pil_image_to_png(img, out_path)
+                    return GeneratedMediaArtifact(
+                        media_id=stem,
+                        filename=f"{stem}.png",
+                        media_kind="image",
+                        mime_type="image/png",
+                        file_path=out_path,
+                        width=w,
+                        height=h,
+                        num_frames=1,
+                    )
+                vid = ((decoded[0].clamp(-1, 1) + 1.0) / 2.0).float().cpu().numpy()
+                frames = [np.transpose(vid[:, t], (1, 2, 0)) for t in range(vid.shape[1])]
+                prune_media_directory(self.media_dir)
+                stem = f"gen_{secrets.token_hex(16)}"
+                out_path = self.media_dir / f"{stem}.mp4"
+                w, h, n_f = _save_frames_to_mp4(frames, out_path, fps=12)
+                return GeneratedMediaArtifact(
+                    media_id=stem,
+                    filename=f"{stem}.mp4",
+                    media_kind="video",
+                    mime_type="video/mp4",
+                    file_path=out_path,
+                    width=w,
+                    height=h,
+                    num_frames=n_f,
+                )
+
     def _release_pipe_unlocked(self) -> None:
+        self._te_components = None
+        self._denoise_components = None
+        self._vae_components = None
         if self._pipe is not None:
             self._pipe = None
             self._loaded_mode_has_image = None

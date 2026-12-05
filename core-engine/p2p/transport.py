@@ -21,11 +21,13 @@ from p2p.serializer import (
     InferenceHeartbeatFrame,
     InferenceRequestFrame,
     PacketType,
+    TensorBundleFrame,
     deserialize_activation_tensor,
     deserialize_decoded_token,
     deserialize_inference_error,
     deserialize_inference_heartbeat,
     deserialize_inference_request,
+    deserialize_tensor_bundle,
 )
 
 logger = logging.getLogger("shardai.p2p.transport")
@@ -220,6 +222,7 @@ async def dispatch_p2p_frame(
     on_inference_request: Callable[[InferenceRequestFrame], Awaitable[None]] | None = None,
     on_inference_error: Callable[[InferenceErrorFrame], Awaitable[None]] | None = None,
     on_inference_heartbeat: Callable[[InferenceHeartbeatFrame], Awaitable[None]] | None = None,
+    on_tensor_bundle: Callable[[TensorBundleFrame], Awaitable[None]] | None = None,
 ) -> None:
     """Validate, deserialize, and dispatch a single binary P2P frame."""
     frame_len = len(frame_bytes)
@@ -261,6 +264,16 @@ async def dispatch_p2p_frame(
         hb_frame = deserialize_inference_heartbeat(frame_bytes)
         if on_inference_heartbeat is not None:
             await on_inference_heartbeat(hb_frame)
+    elif pkt_type == int(PacketType.TENSOR_BUNDLE):
+        if on_tensor_bundle is None:
+            raise ValueError(
+                "Received TENSOR_BUNDLE frame but no on_tensor_bundle handler is registered."
+            )
+        bundle_frame = await asyncio.to_thread(
+            deserialize_tensor_bundle,
+            frame_bytes,
+        )
+        await on_tensor_bundle(bundle_frame)
     else:
         raise ValueError(f"Unsupported P2P packet type: {pkt_type}")
 
@@ -274,6 +287,7 @@ async def handle_incoming_p2p_stream(
     on_inference_request: Callable[[InferenceRequestFrame], Awaitable[None]] | None = None,
     on_inference_error: Callable[[InferenceErrorFrame], Awaitable[None]] | None = None,
     on_inference_heartbeat: Callable[[InferenceHeartbeatFrame], Awaitable[None]] | None = None,
+    on_tensor_bundle: Callable[[TensorBundleFrame], Awaitable[None]] | None = None,
     authorize_peer_ip: Callable[[str | None], bool] | None = None,
 ) -> None:
     """Read, validate, deserialize, and process a binary P2P frame before sending ACK/NACK."""
@@ -320,6 +334,7 @@ async def handle_incoming_p2p_stream(
                 on_inference_request=on_inference_request,
                 on_inference_error=on_inference_error,
                 on_inference_heartbeat=on_inference_heartbeat,
+                on_tensor_bundle=on_tensor_bundle,
             )
         finally:
             current_tcp_peer_ip.reset(tcp_token)
@@ -351,6 +366,7 @@ async def receive_activations(
     on_inference_request: Callable[[InferenceRequestFrame], Awaitable[None]] | None = None,
     on_inference_error: Callable[[InferenceErrorFrame], Awaitable[None]] | None = None,
     on_inference_heartbeat: Callable[[InferenceHeartbeatFrame], Awaitable[None]] | None = None,
+    on_tensor_bundle: Callable[[TensorBundleFrame], Awaitable[None]] | None = None,
     authorize_peer_ip: Callable[[str | None], bool] | None = None,
     max_concurrent_streams: int = MAX_CONCURRENT_INCOMING_TCP_STREAMS,
 ) -> asyncio.AbstractServer:
@@ -404,6 +420,7 @@ async def receive_activations(
                 on_inference_request=on_inference_request,
                 on_inference_error=on_inference_error,
                 on_inference_heartbeat=on_inference_heartbeat,
+                on_tensor_bundle=on_tensor_bundle,
                 authorize_peer_ip=authorize_peer_ip,
             )
         finally:
