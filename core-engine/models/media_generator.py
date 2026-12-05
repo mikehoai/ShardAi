@@ -19,6 +19,8 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import gc
+import inspect
 import io
 import json
 import logging
@@ -1979,13 +1981,7 @@ class UniversalMediaGenerator:
             comps = self._ensure_denoise_stage_loaded()
             sharded_dit: ShardedDiTModule | None = comps.get("sharded_dit")
             if sharded_dit is None:
-                sharded_dit = ShardedDiTModule.slice_in_place(
-                    comps["denoiser"],
-                    block_start=0,
-                    block_end=0,
-                    is_first=False,
-                    is_last=True,
-                )
+                raise RuntimeError("Denoiser stage is not configured as a sharded DiT block slice.")
             with torch.inference_mode():
                 torch_in = self._tensors_from_numpy(tensors)
                 torch_out = sharded_dit.forward_shard(torch_in, metadata)
@@ -2014,6 +2010,8 @@ class UniversalMediaGenerator:
             scheduler = comps.get("scheduler")
             denoiser = comps["denoiser"]
             sharded_dit: ShardedDiTModule | None = comps.get("sharded_dit")
+            if sharded_dit is not None and not sharded_dit.is_first:
+                raise RuntimeError("Non-first DiT denoiser shard cannot drive the scheduler loop.")
             t_cfg = getattr(denoiser, "config", None)
             in_channels = int(getattr(t_cfg, "in_channels", 16) or 16)
             lat_h = max(8, height // 8)
@@ -2140,14 +2138,24 @@ class UniversalMediaGenerator:
                 )
 
     def _release_pipe_unlocked(self) -> None:
+        had_loaded = any(
+            x is not None
+            for x in (
+                self._pipe,
+                self._te_components,
+                self._denoise_components,
+                self._vae_components,
+            )
+        )
+        self._pipe = None
         self._te_components = None
         self._denoise_components = None
         self._vae_components = None
-        if self._pipe is not None:
-            self._pipe = None
-            self._loaded_mode_has_image = None
-            self._loaded_family = None
-            self._loaded_companion_repo = None
+        self._loaded_mode_has_image = None
+        self._loaded_family = None
+        self._loaded_companion_repo = None
+        if had_loaded:
+            gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             elif (
