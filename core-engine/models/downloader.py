@@ -2320,6 +2320,81 @@ class ModelDownloader:
             raise ValueError(f"Expected a .gguf mmproj filename, got: '{mmproj_filename}'")
         return target_path
 
+    def validate_mmproj_preflight(
+        self,
+        *,
+        model_id: str,
+        source_type: str,
+        mmproj_filename: str | None,
+    ) -> None:
+        """Validate `mmproj_filename` before starting SSE streaming or node startup."""
+        cleaned_mmproj = mmproj_filename.strip() if mmproj_filename else ""
+        if not cleaned_mmproj:
+            return
+
+        cleaned_id = model_id.strip()
+        effective_source = (source_type or "catalog").strip().lower()
+        if effective_source in ("catalog", "huggingface"):
+            if is_direct_gguf_url(cleaned_id):
+                effective_source = "direct_url"
+            elif Path(cleaned_id).suffix.lower() == ".gguf" and (
+                Path(cleaned_id).is_absolute()
+                or Path(cleaned_id).expanduser().exists()
+                or cleaned_id.startswith((".", "~"))
+                or "\\" in cleaned_id
+            ):
+                effective_source = "local_file"
+
+        if cleaned_mmproj.lower().startswith(("http://", "https://")):
+            normalized_url = normalize_direct_gguf_url(cleaned_mmproj)
+            self.resolve_direct_url_path(normalized_url)
+            parsed = urlparse(normalized_url)
+            raw_name = unquote(Path(parsed.path).name).lower()
+            suffix = Path(raw_name).suffix
+            if (
+                not is_direct_gguf_url(normalized_url)
+                or (suffix and suffix != ".gguf")
+                or (not raw_name.endswith(".gguf") and ".gguf" not in normalized_url.lower())
+            ):
+                raise ValueError(
+                    f"Expected a direct .gguf URL for mmproj_filename, got: '{cleaned_mmproj}'"
+                )
+            return
+
+        if effective_source == "direct_url":
+            direct_path = self.resolve_direct_url_path(cleaned_id)
+            if cleaned_mmproj not in (direct_path.name, str(direct_path)):
+                self.resolve_safe_local_model_path(cleaned_mmproj)
+            return
+
+        raw_mmproj = Path(cleaned_mmproj).expanduser()
+        is_explicit_local_path = (
+            raw_mmproj.is_absolute()
+            or cleaned_mmproj.startswith((".", "~"))
+            or "\\" in cleaned_mmproj
+        )
+        if effective_source == "local_file" or is_explicit_local_path:
+            if (
+                is_explicit_local_path
+                or effective_source != "local_file"
+                or "/" in cleaned_mmproj
+            ):
+                self.resolve_safe_local_model_path(cleaned_mmproj)
+            else:
+                local_path = self.resolve_safe_local_model_path(cleaned_id)
+                if cleaned_mmproj not in (local_path.name, str(local_path)):
+                    base_dir = local_path if local_path.is_dir() else local_path.parent
+                    self.resolve_safe_local_model_path(str(base_dir / raw_mmproj.name))
+            return
+
+        catalog_entry = self.lookup_catalog_entry(cleaned_id)
+        repo_id = normalize_hf_repo_id(
+            str(catalog_entry["repo_id"])
+            if catalog_entry and catalog_entry.get("repo_id")
+            else cleaned_id
+        )
+        self.resolve_mmproj_in_models_dir(repo_id, cleaned_mmproj)
+
     def _emit_helper(
         self,
         on_event: Callable[[DownloadProgressEvent], None] | None,
@@ -3159,6 +3234,13 @@ class ModelDownloader:
 
         if effective_mmproj is None:
             return None
+
+        if effective_mmproj.lower().startswith(("http://", "https://")):
+            return await self._ensure_direct_url_downloaded(
+                url=normalize_direct_gguf_url(effective_mmproj),
+                filename=None,
+                _emit=_emit,
+            )
 
         repo_mmproj_dir = self._resolve_mmproj_repo_dir(repo_id)
         target_path = self.resolve_mmproj_in_models_dir(repo_id, effective_mmproj)

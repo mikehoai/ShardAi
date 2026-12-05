@@ -5535,6 +5535,11 @@ async def stream_model_download(
             runtime.model_downloader.resolve_safe_model_dir(cleaned_id)
         else:
             runtime.model_downloader.resolve_safe_gguf_path(cleaned_id)
+        runtime.model_downloader.validate_mmproj_preflight(
+            model_id=cleaned_id,
+            source_type=source_type.value,
+            mmproj_filename=mmproj_filename,
+        )
     except PermissionError as perm_exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -5816,13 +5821,33 @@ def _is_partial_gguf_error(exc: BaseException, model_path: Path | None = None) -
     )
 
 
+def _http_exception_for_model_error(
+    exc: PermissionError | FileNotFoundError | ValueError,
+) -> HTTPException:
+    """Translate model path/download validation errors into 403/404/422 HTTP responses."""
+    if isinstance(exc, PermissionError):
+        return HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        )
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail=str(exc),
+    )
+
+
 async def _download_model_with_http_errors(
     request: StartNodeRequest,
     *,
     shard_layer_start: int | None,
     shard_layer_end: int | None,
 ) -> Path:
-    """Resolve/download model weights and translate local, partial-shard, and network errors."""
+    """Resolve/download model weights and translate validation, partial-shard, and network errors."""
     try:
         return await runtime.model_downloader.ensure_model_downloaded(
             request.model_id,
@@ -5832,35 +5857,18 @@ async def _download_model_with_http_errors(
             filename=request.filename,
             mmproj_filename=request.mmproj_filename,
         )
-    except PermissionError as perm_exc:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=str(perm_exc),
-        ) from perm_exc
-    except FileNotFoundError as not_found_exc:
-        if request.source_type == ModelSourceType.LOCAL_FILE:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=str(not_found_exc),
-            ) from not_found_exc
-        if isinstance(not_found_exc, _REMOTE_DOWNLOAD_UNAVAILABLE_ERRORS):
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Remote model download unavailable for '{request.model_id}': {not_found_exc}",
-            ) from not_found_exc
-        raise
     except _REMOTE_DOWNLOAD_UNAVAILABLE_ERRORS as net_exc:
+        if (
+            request.source_type == ModelSourceType.LOCAL_FILE
+            and isinstance(net_exc, FileNotFoundError)
+        ):
+            raise _http_exception_for_model_error(net_exc) from net_exc
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=f"Remote model download unavailable for '{request.model_id}': {net_exc}",
         ) from net_exc
-    except ValueError as val_exc:
-        if request.source_type == ModelSourceType.LOCAL_FILE or _is_partial_gguf_error(val_exc):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=str(val_exc),
-            ) from val_exc
-        raise
+    except (PermissionError, FileNotFoundError, ValueError) as exc:
+        raise _http_exception_for_model_error(exc) from exc
     except RuntimeError as rt_exc:
         if _is_partial_gguf_error(rt_exc):
             raise HTTPException(
@@ -5978,6 +5986,15 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 ) from perm_exc
             except Exception:
                 probe_path = None
+
+        try:
+            runtime.model_downloader.validate_mmproj_preflight(
+                model_id=request.model_id.strip(),
+                source_type=request.source_type.value,
+                mmproj_filename=request.mmproj_filename,
+            )
+        except (PermissionError, FileNotFoundError, ValueError) as mmproj_exc:
+            raise _http_exception_for_model_error(mmproj_exc) from mmproj_exc
 
         if probe_path is not None and probe_path.exists():
             try:
