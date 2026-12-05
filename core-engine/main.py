@@ -5771,13 +5771,58 @@ def _path_has_partial_gguf_shard(model_path: Path) -> bool:
     return any(is_partial_gguf_shard(part_path) for part_path in part_paths)
 
 
+_REMOTE_DOWNLOAD_ERROR_TYPES: list[type[BaseException]] = [
+    httpx.HTTPError,
+    ConnectionError,
+    TimeoutError,
+    socket.gaierror,
+]
+try:
+    import httpx2  # type: ignore[import-not-found]
+
+    _REMOTE_DOWNLOAD_ERROR_TYPES.append(httpx2.HTTPError)
+except ImportError:
+    pass
+try:
+    from huggingface_hub.errors import (  # type: ignore[import-not-found]
+        HfHubHTTPError,
+        LocalEntryNotFoundError,
+        OfflineModeIsEnabled,
+    )
+
+    _REMOTE_DOWNLOAD_ERROR_TYPES.extend(
+        (HfHubHTTPError, LocalEntryNotFoundError, OfflineModeIsEnabled)
+    )
+except ImportError:
+    pass
+_REMOTE_DOWNLOAD_UNAVAILABLE_ERRORS: tuple[type[BaseException], ...] = tuple(
+    _REMOTE_DOWNLOAD_ERROR_TYPES
+)
+
+
+def _is_partial_gguf_error(exc: BaseException, model_path: Path | None = None) -> bool:
+    """Return True if `exc` reflects an incomplete/unfillable partial GGUF shard."""
+    if model_path is not None and _path_has_partial_gguf_shard(model_path):
+        return True
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "partial layer shard",
+            "missing required byte intervals",
+            "missing required header/fingerprint prefix",
+            "shard manifest",
+        )
+    )
+
+
 async def _download_model_with_http_errors(
     request: StartNodeRequest,
     *,
     shard_layer_start: int | None,
     shard_layer_end: int | None,
 ) -> Path:
-    """Resolve/download model weights and translate `LOCAL_FILE` errors into HTTP statuses."""
+    """Resolve/download model weights and translate local, partial-shard, and network errors."""
     try:
         return await runtime.model_downloader.ensure_model_downloaded(
             request.model_id,
@@ -5798,13 +5843,30 @@ async def _download_model_with_http_errors(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(not_found_exc),
             ) from not_found_exc
+        if isinstance(not_found_exc, _REMOTE_DOWNLOAD_UNAVAILABLE_ERRORS):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Remote model download unavailable for '{request.model_id}': {not_found_exc}",
+            ) from not_found_exc
         raise
+    except _REMOTE_DOWNLOAD_UNAVAILABLE_ERRORS as net_exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Remote model download unavailable for '{request.model_id}': {net_exc}",
+        ) from net_exc
     except ValueError as val_exc:
-        if request.source_type == ModelSourceType.LOCAL_FILE:
+        if request.source_type == ModelSourceType.LOCAL_FILE or _is_partial_gguf_error(val_exc):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=str(val_exc),
             ) from val_exc
+        raise
+    except RuntimeError as rt_exc:
+        if _is_partial_gguf_error(rt_exc):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=str(rt_exc),
+            ) from rt_exc
         raise
 
 
@@ -6319,6 +6381,16 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 max_ram_mb=request.max_ram_mb,
                 use_mmap=use_mmap,
             )
+        except (ValueError, RuntimeError) as load_exc:
+            if _is_partial_gguf_error(load_exc, local_model_path):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Cannot load partial GGUF shard for '{request.model_id}': {load_exc}",
+                ) from load_exc
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to load model '{request.model_id}': {load_exc}",
+            ) from load_exc
         except Exception as load_exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -6326,6 +6398,14 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
             ) from load_exc
 
         if not is_offline_mode() and not runtime.model_runner.is_real_model:
+            if _path_has_partial_gguf_shard(local_model_path):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"Model '{request.model_id}' is only a partial GGUF shard on disk "
+                        "and cannot be loaded for Solo full-model inference."
+                    ),
+                )
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=(

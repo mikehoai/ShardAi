@@ -378,7 +378,26 @@ async def test_tracker_client_sends_room_id_and_retries_on_transient_503() -> No
     assert peers[0].room_id == "team-alpha"
 
 
-def test_available_rooms_lobby_and_unlisted_visibility() -> None:
+def test_available_rooms_lobby_and_unlisted_visibility(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from models.downloader import ModelDownloader
+
+    isolated_models_dir = (tmp_path / "models").resolve()
+    isolated_models_dir.mkdir(parents=True, exist_ok=True)
+    isolated_cache_dir = (tmp_path / "cache_models").resolve()
+    isolated_cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(
+        runtime,
+        "model_downloader",
+        ModelDownloader(
+            cache_dir=isolated_cache_dir,
+            models_dir=isolated_models_dir,
+            catalog_cache_path=tmp_path / "models_cache.json",
+        ),
+    )
+
     # 1. Start a listed private room -> MUST appear in GET /available-rooms with is_private=True
     res_listed = client.post(
         "/start-node",

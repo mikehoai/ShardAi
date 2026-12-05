@@ -2338,6 +2338,8 @@ class ModelDownloader:
         _emit: Callable[[DownloadProgressEvent], None],
     ) -> Path:
         """Produce a lightweight deterministic GGUF stub when `SHARDAI_OFFLINE_MODE=true`."""
+        if is_partial_gguf_shard(target_path):
+            target_path = target_path.with_suffix(".offline-stub.gguf")
         target_path.parent.mkdir(parents=True, exist_ok=True)
         simulated_total = 4_680_000_000
         for step_pct in (15.0, 40.0, 70.0, 95.0):
@@ -2983,7 +2985,9 @@ class ModelDownloader:
             if range_ok is not None:
                 return target_path
 
-        if target_path.is_file():
+        if target_path.is_file() and not (
+            is_offline_mode() and self._http_transport is None and is_partial_gguf_shard(target_path)
+        ):
             logger.warning(
                 "Cached file '%s' failed GGUF validation (size=%d); re-downloading.",
                 target_path.name,
@@ -2992,7 +2996,12 @@ class ModelDownloader:
             shard_manifest_path(target_path).unlink(missing_ok=True)
 
         if is_offline_mode() and self._http_transport is None:
-            return await self._simulate_offline_gguf(url, target_path, _emit)
+            sim_target = (
+                target_path.with_suffix(".offline-stub.gguf")
+                if is_partial_gguf_shard(target_path)
+                else target_path
+            )
+            return await self._simulate_offline_gguf(url, sim_target, _emit)
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = target_path.with_suffix(target_path.suffix + ".part")
@@ -3274,6 +3283,7 @@ class ModelDownloader:
 
         # In offline simulation mode, check both ~/.shardai/models and legacy cache_models
         if is_offline_mode():
+            needs_full_weights = shard_layer_start is None or shard_layer_end is None
             split_filenames = (
                 expand_split_gguf_filenames(resolved_filename)
                 if resolved_filename is not None
@@ -3288,6 +3298,7 @@ class ModelDownloader:
                 else [self.resolve_gguf_in_models_dir(repo_id, None)]
             )
             target_path = part_paths[0]
+            has_partial_cached = any(is_partial_gguf_shard(p) for p in part_paths)
             _emit(
                 DownloadProgressEvent(
                     model_id=model_id,
@@ -3308,7 +3319,9 @@ class ModelDownloader:
             self._resolved_mmproj_paths[repo_id] = mmproj_path
             mmproj_str = str(mmproj_path) if mmproj_path is not None else None
 
-            if all(is_valid_gguf_file(p, min_bytes=len(GGUF_MAGIC)) for p in part_paths):
+            if not (needs_full_weights and has_partial_cached) and all(
+                is_valid_gguf_file(p, min_bytes=len(GGUF_MAGIC)) for p in part_paths
+            ):
                 size_bytes = sum(p.stat().st_size for p in part_paths)
                 _emit(
                     DownloadProgressEvent(
@@ -3325,8 +3338,10 @@ class ModelDownloader:
                 return DownloadedModelArtifacts(model_path=target_path, mmproj_path=mmproj_path)
 
             for part_path in part_paths:
-                if part_path.is_file() and not is_valid_gguf_file(
-                    part_path, min_bytes=len(GGUF_MAGIC)
+                if (
+                    part_path.is_file()
+                    and not is_partial_gguf_shard(part_path)
+                    and not is_valid_gguf_file(part_path, min_bytes=len(GGUF_MAGIC))
                 ):
                     logger.warning(
                         "Offline cached GGUF '%s' failed validation (size=%d); regenerating stub.",
@@ -3335,9 +3350,36 @@ class ModelDownloader:
                     )
                     part_path.unlink(missing_ok=True)
 
+            if needs_full_weights and has_partial_cached:
+                # Never hand a sparse partial shard to Solo full-model startup and never
+                # unlink/overwrite the user's real partial GGUF on disk.
+                stub_path = target_path.with_suffix(".offline-stub.gguf")
+                if is_complete_gguf_file(stub_path, min_bytes=len(GGUF_MAGIC)):
+                    size_bytes = stub_path.stat().st_size
+                    _emit(
+                        DownloadProgressEvent(
+                            model_id=model_id,
+                            status="cached",
+                            progress_percent=100.0,
+                            downloaded_bytes=size_bytes,
+                            total_bytes=size_bytes,
+                            local_path=str(stub_path),
+                            mmproj_path=mmproj_str,
+                            message=(
+                                f"Model '{model_id}' ready from offline simulation stub "
+                                f"({stub_path.name})."
+                            ),
+                        )
+                    )
+                    return DownloadedModelArtifacts(
+                        model_path=stub_path, mmproj_path=mmproj_path
+                    )
+                sim_path = await self._simulate_offline_gguf(model_id, stub_path, _emit)
+                return DownloadedModelArtifacts(model_path=sim_path, mmproj_path=mmproj_path)
+
             if len(part_paths) == 1:
                 cached, existing_path = self.is_model_cached(model_id)
-                if cached:
+                if cached and not (needs_full_weights and is_partial_gguf_shard(existing_path)):
                     size_bytes = existing_path.stat().st_size
                     _emit(
                         DownloadProgressEvent(
@@ -3354,14 +3396,21 @@ class ModelDownloader:
                     return DownloadedModelArtifacts(
                         model_path=existing_path, mmproj_path=mmproj_path
                     )
-                sim_path = await self._simulate_offline_gguf(model_id, target_path, _emit)
+                sim_target = (
+                    target_path.with_suffix(".offline-stub.gguf")
+                    if is_partial_gguf_shard(target_path)
+                    else target_path
+                )
+                sim_path = await self._simulate_offline_gguf(model_id, sim_target, _emit)
                 return DownloadedModelArtifacts(model_path=sim_path, mmproj_path=mmproj_path)
 
             total_parts = len(part_paths)
             simulated_total = 4_680_000_000 * total_parts
             for idx, part_path in enumerate(part_paths):
                 part_path.parent.mkdir(parents=True, exist_ok=True)
-                if not is_valid_gguf_file(part_path, min_bytes=len(GGUF_MAGIC)):
+                if not is_valid_gguf_file(
+                    part_path, min_bytes=len(GGUF_MAGIC)
+                ) and not is_partial_gguf_shard(part_path):
                     await asyncio.sleep(0.02)
                     step_pct = min(
                         99.0,
@@ -3558,7 +3607,7 @@ class ModelDownloader:
                 final_part_paths.append(part_path)
                 continue
 
-            if part_path.is_file():
+            if part_path.is_file() and not is_partial_gguf_shard(part_path):
                 logger.warning(
                     "Cached GGUF file '%s' failed validation (size=%d); removing and re-downloading.",
                     part_path.name,
