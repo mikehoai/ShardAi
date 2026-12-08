@@ -67,26 +67,26 @@ class ClusterExecutionPlan(BaseModel):
     assignments: list[StageAssignment] = Field(default_factory=list)
 
 
+def _node_rank_key(cap: NodeCapability) -> tuple[int, float, float, str]:
+    """Return peer-invariant rank key: primary, compute tier, RAM desc, node_id asc."""
+    return (
+        -(1 if cap.is_primary else 0),
+        -compute_tier_weight(cap.compute_tier),
+        -round(max(0.0, float(cap.available_ram_gb)), 3),
+        cap.node_id,
+    )
+
+
 def elect_deterministic_coordinator(capabilities: Sequence[NodeCapability]) -> str:
     """Elect a deterministic stateless coordinator across room peers.
 
-    Ranks by (primary_flag, compute_tier_weight, available_ram_gb, lowest rtt_ms,
-    lexicographical node_id) so every peer computes the exact same coordinator
-    without leader-election network round-trips.
+    Ranks by (primary_flag, compute_tier_weight, available_ram_gb, ascending
+    lexicographical node_id) without observer-relative RTT so every peer
+    computes the exact same coordinator matching Stage 0 without round-trips.
     """
     if not capabilities:
         return ""
-    best = max(
-        capabilities,
-        key=lambda c: (
-            1 if c.is_primary else 0,
-            compute_tier_weight(c.compute_tier),
-            round(max(0.0, float(c.available_ram_gb)), 3),
-            -(float(c.rtt_ms) if c.rtt_ms is not None else 9999.0),
-            c.node_id,
-        ),
-    )
-    return best.node_id
+    return min(capabilities, key=_node_rank_key).node_id
 
 
 def allocate_layers_by_stage_time(
@@ -108,17 +108,8 @@ def allocate_layers_by_stage_time(
     head_overhead = max(0.0, float(head_overhead_gb))
 
     # Order stage workers stably: deterministic coordinator/tier first, then node_id
-    # so stage 0 gets a capable node while entry-only weak laptops stay light.
-    ordered = sorted(
-        capabilities,
-        key=lambda c: (
-            -(1 if c.is_primary else 0),
-            -compute_tier_weight(c.compute_tier),
-            -round(max(0.0, float(c.available_ram_gb)), 3),
-            float(c.rtt_ms) if c.rtt_ms is not None else 9999.0,
-            c.node_id,
-        ),
-    )
+    # ascending so stage 0 matches the elected coordinator while remaining peer-invariant.
+    ordered = sorted(capabilities, key=_node_rank_key)
 
     max_layers_cap: dict[str, int] = {}
     weights: dict[str, float] = {}
@@ -152,7 +143,6 @@ def allocate_layers_by_stage_time(
             pool,
             key=lambda c: (
                 (counts[c.node_id] + 1) / weights[c.node_id],
-                c.rtt_ms if c.rtt_ms is not None else 9999.0,
                 c.node_id,
             ),
         )
@@ -184,7 +174,7 @@ def plan_cluster_execution(
     coordinator_id = elect_deterministic_coordinator(capabilities)
     resolved_entry = entry_node_id
     if not resolved_entry:
-        entry_nodes = [c.node_id for c in capabilities if c.is_entry]
+        entry_nodes = sorted(c.node_id for c in capabilities if c.is_entry)
         resolved_entry = entry_nodes[0] if entry_nodes else coordinator_id
 
     allocations = allocate_layers_by_stage_time(
