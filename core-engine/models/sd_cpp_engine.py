@@ -183,31 +183,36 @@ class StableDiffusionCppEngine:
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         )
-        stderr_tail: list[str] = []
+        output_tail: list[str] = []
 
-        def _drain_stderr() -> None:
-            if proc.stderr is None:
+        def _drain_output() -> None:
+            if proc.stdout is None:
                 return
-            for line in proc.stderr:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                stderr_tail.append(stripped)
-                if len(stderr_tail) > 40:
-                    del stderr_tail[0]
-                m = _STEP_RE.search(stripped)
-                if m and on_step is not None:
-                    try:
-                        on_step(int(m.group(1)), int(m.group(2)))
-                    except Exception:
-                        pass
+            try:
+                for line in proc.stdout:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    output_tail.append(stripped[:500])
+                    if len(output_tail) > 40:
+                        del output_tail[0]
+                    m = _STEP_RE.search(stripped)
+                    if m and on_step is not None:
+                        try:
+                            on_step(int(m.group(1)), int(m.group(2)))
+                        except Exception:
+                            pass
+            except ValueError:
+                pass
 
-        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        stderr_thread.start()
+        output_thread = threading.Thread(target=_drain_output, daemon=True)
+        output_thread.start()
 
         try:
             deadline = time.monotonic() + float(timeout_seconds)
@@ -222,10 +227,10 @@ class StableDiffusionCppEngine:
                     )
                 time.sleep(0.05)
 
-            stderr_thread.join(timeout=2.0)
+            output_thread.join(timeout=2.0)
             rc = int(proc.returncode or 0)
             if rc != 0:
-                detail = "; ".join(stderr_tail[-5:]) or f"exit code {rc}"
+                detail = "; ".join(output_tail[-5:]) or f"exit code {rc}"
                 raise RuntimeError(f"stable-diffusion.cpp failed ({detail}).")
             if not out_path.is_file() or out_path.stat().st_size == 0:
                 raise RuntimeError("stable-diffusion.cpp completed without producing an output PNG.")
@@ -241,19 +246,16 @@ class StableDiffusionCppEngine:
         except BaseException:
             if proc.poll() is None:
                 self._terminate_process(proc)
-            stderr_thread.join(timeout=1.0)
+            output_thread.join(timeout=1.0)
             raise
         finally:
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except Exception:
-                    pass
-            if proc.stderr is not None:
-                try:
-                    proc.stderr.close()
-                except Exception:
-                    pass
+            if not output_thread.is_alive():
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
 
     @staticmethod
     def _terminate_process(proc: subprocess.Popen[Any]) -> None:
