@@ -1116,6 +1116,7 @@ class LocalNodeRuntime:
         self.pending_tensor_bundle_queues: dict[
             str, asyncio.Queue[TensorBundleFrame | InferenceErrorFrame]
         ] = {}
+        self._spec_verify_next_peers: dict[str, PeerNodeInfo] = {}
         self._compute_tier_cache: str | None = None
         self._proxied_inference_tasks: set[asyncio.Task[None]] = set()
         self._tensor_bundle_tasks: set[asyncio.Task[None]] = set()
@@ -1491,6 +1492,73 @@ class LocalNodeRuntime:
         self._tensor_bundle_tasks.clear()
         self.pending_proxy_queues.clear()
         self.pending_tensor_bundle_queues.clear()
+        self._spec_verify_next_peers.clear()
+
+    def _record_spec_verify_peer(self, request_id: str, peer: PeerNodeInfo) -> None:
+        """Track the downstream peer that accepted `spec_verify_in` for `request_id`."""
+        self._spec_verify_next_peers[request_id] = peer
+        while len(self._spec_verify_next_peers) > 1024:
+            oldest_req_id = next(iter(self._spec_verify_next_peers))
+            self._spec_verify_next_peers.pop(oldest_req_id, None)
+
+    async def _send_spec_verify_rollback_to_candidates(
+        self,
+        *,
+        request_id: str,
+        candidates: list[PeerNodeInfo],
+        total_layers: int,
+        metadata: dict[str, Any],
+        origin_ip: str | None,
+        origin_port: int,
+        origin_peer_id: str | None,
+    ) -> None:
+        """Send `spec_verify_rollback` across ordered middle candidates with failover."""
+        if not candidates:
+            return
+        last_err: Exception | None = None
+        for cand in candidates:
+            resolved_origin_ip = (
+                origin_ip
+                if origin_ip is not None
+                else _resolve_advertise_ip(
+                    cand.ip_address,
+                    cand.port,
+                    public_ip=self.public_ip,
+                )
+            )
+            rb_frame = serialize_tensor_bundle(
+                request_id=request_id,
+                stage_kind="spec_verify_rollback",
+                tensors={},
+                origin_ip=resolved_origin_ip,
+                origin_port=origin_port,
+                current_layer=self.shard_layer_end,
+                total_layers=total_layers,
+                metadata=dict(metadata),
+                origin_peer_id=origin_peer_id,
+                use_bfloat16_wire=False,
+                force_compression=False,
+            )
+            try:
+                await self.send_frame_to_peer(
+                    peer=cand,
+                    frame=rb_frame,
+                    timeout_seconds=10.0,
+                    ack_timeout_seconds=10.0,
+                )
+                return
+            except Exception as exc:
+                last_err = exc
+                logger.warning(
+                    "spec_verify_rollback to %s (%s:%d) failed (%s); trying next middle candidate...",
+                    cand.peer_id,
+                    cand.ip_address,
+                    cand.port,
+                    exc,
+                )
+        raise RuntimeError(
+            f"All downstream middle peers failed spec_verify_rollback: {last_err}"
+        )
 
     def _resolve_cached_compute_tier(self) -> Literal["cuda", "mps", "cpu"]:
         """Return the cached local hardware tier (`cuda`, `mps`, or `cpu`)."""
@@ -2070,6 +2138,7 @@ class LocalNodeRuntime:
                     )
                 completed_layer = self.shard_layer_end
                 total_layers = int(frame.metadata.get("total_layers") or self.total_layers)
+                tracked_peer = self._spec_verify_next_peers.pop(frame.request_id, None)
                 if completed_layer < (total_layers - 1):
                     next_candidates = self.find_candidate_peers_for_next_layer(completed_layer)
                     # Tail already rolled back before returning `spec_verify_out`; only forward
@@ -2077,26 +2146,30 @@ class LocalNodeRuntime:
                     middle_candidates = [
                         c for c in next_candidates if c.shard_layer_end < (total_layers - 1)
                     ]
-                    if middle_candidates:
-                        fwd_rb = serialize_tensor_bundle(
-                            request_id=frame.request_id,
-                            stage_kind="spec_verify_rollback",
-                            tensors={},
-                            origin_ip=frame.origin_ip,
-                            origin_port=frame.origin_port,
-                            current_layer=completed_layer,
-                            total_layers=total_layers,
-                            metadata=dict(frame.metadata),
-                            origin_peer_id=frame.origin_peer_id,
-                            use_bfloat16_wire=False,
-                            force_compression=False,
-                        )
-                        await self.send_frame_to_peer(
-                            peer=middle_candidates[0],
-                            frame=fwd_rb,
-                            timeout_seconds=10.0,
-                            ack_timeout_seconds=10.0,
-                        )
+                    if tracked_peer is not None:
+                        if tracked_peer.shard_layer_end >= (total_layers - 1):
+                            # Speculative verification bypassed Middle directly to Tail.
+                            ordered_middle_candidates: list[PeerNodeInfo] = []
+                        else:
+                            ordered_middle_candidates = [
+                                tracked_peer,
+                                *[
+                                    c
+                                    for c in middle_candidates
+                                    if c.peer_id != tracked_peer.peer_id
+                                ],
+                            ]
+                    else:
+                        ordered_middle_candidates = middle_candidates
+                    await self._send_spec_verify_rollback_to_candidates(
+                        request_id=frame.request_id,
+                        candidates=ordered_middle_candidates,
+                        total_layers=total_layers,
+                        metadata=dict(frame.metadata),
+                        origin_ip=frame.origin_ip,
+                        origin_port=frame.origin_port,
+                        origin_peer_id=frame.origin_peer_id,
+                    )
                 return
             if frame.stage_kind == "spec_verify_in":
                 hidden_arr = np.asarray(frame.tensors["hidden_states"], dtype=np.float32)
@@ -2196,7 +2269,8 @@ class LocalNodeRuntime:
                         force_compression=(self.network_status != NetworkStatus.LAN_ONLY),
                     )
                     last_err = None
-                    for cand in next_candidates:
+                    failed_candidates: list[PeerNodeInfo] = []
+                    for idx, cand in enumerate(next_candidates):
                         try:
                             await self.send_frame_to_peer(
                                 peer=cand,
@@ -2206,9 +2280,16 @@ class LocalNodeRuntime:
                                     bundle_step, len(next_candidates), cand.peer_id
                                 ),
                             )
+                            self._record_spec_verify_peer(frame.request_id, cand)
+                            if idx > 0:
+                                self._promote_failover_peer(
+                                    promoted_peer=cand,
+                                    failed_peers=failed_candidates,
+                                )
                             return
                         except Exception as exc:
                             last_err = exc
+                            failed_candidates.append(cand)
                     raise RuntimeError(f"All downstream peers failed spec_verify_in: {last_err}")
                 return
         except asyncio.CancelledError:
@@ -4875,10 +4956,6 @@ class LocalNodeRuntime:
                 spec_mode = resolve_speculative_mode()
                 spec_proposer = NgramDraftProposer(max_n=4, min_n=1)
                 spec_tracker = SpeculativeSessionTracker(max_k=4, current_k=4)
-                owned_spec_queue = False
-                if request_id not in self.pending_tensor_bundle_queues:
-                    self.pending_tensor_bundle_queues[request_id] = asyncio.Queue(maxsize=8)
-                    owned_spec_queue = True
 
                 while pipe_tokens_emitted < max_tokens:
                     step_idx = pipe_tokens_emitted
@@ -4905,114 +4982,218 @@ class LocalNodeRuntime:
                             (max_tokens - pipe_tokens_emitted - 1),
                         )
                         draft_tokens = spec_proposer.propose(token_ids, k=max_draft)
-                        if len(draft_tokens) >= 2:
+                        candidates = (
+                            self.find_candidate_peers_for_next_layer(self.shard_layer_end)
+                            if len(draft_tokens) >= 2
+                            else []
+                        )
+                        if len(draft_tokens) >= 2 and candidates:
                             verify_input = [token_ids[-1], *draft_tokens]
                             async with self.get_compute_lock():
+                                pre_spec_kv_len = self.model_runner.get_request_kv_length(
+                                    request_id
+                                )
                                 spec_bytes, spec_shape = await asyncio.to_thread(
                                     self.model_runner.forward_pass,
                                     verify_input,
                                     request_id=request_id,
                                     step_index=step_idx,
                                 )
-                            candidates = self.find_candidate_peers_for_next_layer(self.shard_layer_end)
-                            if candidates and len(spec_bytes) <= MAX_UNCOMPRESSED_TENSOR_BYTES:
-                                spec_queue = self.pending_tensor_bundle_queues[request_id]
-                                while not spec_queue.empty():
-                                    spec_queue.get_nowait()
-                                cand = candidates[0]
-                                adv_ip = _resolve_advertise_ip(
-                                    cand.ip_address, cand.port, public_ip=self.public_ip
-                                )
-                                step_timeout = self.resolve_step_timeout(
-                                    step_idx, len(candidates), cand.peer_id
-                                )
-                                spec_bundle = serialize_tensor_bundle(
-                                    request_id=request_id,
-                                    stage_kind="spec_verify_in",
-                                    tensors={
-                                        "hidden_states": np.frombuffer(spec_bytes, dtype=np.float32)
+                            candidates = self.find_candidate_peers_for_next_layer(
+                                self.shard_layer_end
+                            )
+                            if (
+                                not candidates
+                                or len(spec_bytes) > MAX_UNCOMPRESSED_TENSOR_BYTES
+                            ):
+                                async with self.get_compute_lock():
+                                    await asyncio.to_thread(
+                                        self.model_runner.rollback_request_cache,
+                                        request_id,
+                                        pre_spec_kv_len,
+                                    )
+                            else:
+                                spec_queue: asyncio.Queue[
+                                    TensorBundleFrame | InferenceErrorFrame
+                                ] = asyncio.Queue(maxsize=8)
+                                self.pending_tensor_bundle_queues[request_id] = spec_queue
+                                spec_target_peer: PeerNodeInfo | None = None
+                                spec_resp_frame: TensorBundleFrame | InferenceErrorFrame | None = None
+                                spec_send_failed = False
+                                try:
+                                    hidden_arr = (
+                                        np.frombuffer(spec_bytes, dtype=np.float32)
                                         .reshape(spec_shape)
                                         .copy()
-                                    },
-                                    origin_ip=adv_ip,
-                                    origin_port=origin_port,
-                                    current_layer=self.shard_layer_end,
-                                    total_layers=self.total_layers,
-                                    metadata={
-                                        "step_index": step_idx,
-                                        "max_tokens": max_tokens,
-                                        "total_layers": self.total_layers,
-                                        "draft_tokens": draft_tokens,
-                                    },
-                                    origin_peer_id=self.node_id,
-                                    use_bfloat16_wire=False,
-                                    force_compression=(
-                                        compress_activations
-                                        and self.network_status != NetworkStatus.LAN_ONLY
-                                    ),
-                                )
-                                await self.send_frame_to_peer(
-                                    peer=cand,
-                                    frame=spec_bundle,
-                                    timeout_seconds=15.0,
-                                    ack_timeout_seconds=step_timeout,
-                                )
-                                pipe_bytes_sent += len(spec_bundle)
-                                resp_frame = await asyncio.wait_for(
-                                    spec_queue.get(),
-                                    timeout=step_timeout,
-                                )
-                                accepted = resp_frame.metadata.get("accepted") or []
-                                rollback_cnt = int(resp_frame.metadata.get("rollback_count", 0) or 0)
-                                verified_kv_len = int(
-                                    resp_frame.metadata.get("verified_kv_len", 0) or 0
-                                )
-                                if rollback_cnt > 0:
-                                    async with self.get_compute_lock():
-                                        await asyncio.to_thread(
-                                            self.model_runner.rollback_request_cache,
-                                            request_id,
-                                            verified_kv_len,
+                                    )
+                                    failed_spec_cands: list[PeerNodeInfo] = []
+                                    last_spec_err: Exception | None = None
+                                    spec_timeout = self.resolve_step_timeout(
+                                        step_idx, len(candidates), candidates[0].peer_id
+                                    )
+                                    for c_idx, cand in enumerate(candidates):
+                                        adv_ip = _resolve_advertise_ip(
+                                            cand.ip_address,
+                                            cand.port,
+                                            public_ip=self.public_ip,
                                         )
-                                    # If middle peer exists before Tail, roll back intermediate layers too.
-                                    if cand.shard_layer_end < (self.total_layers - 1):
-                                        rb_bundle = serialize_tensor_bundle(
+                                        step_timeout = self.resolve_step_timeout(
+                                            step_idx, len(candidates), cand.peer_id
+                                        )
+                                        spec_bundle = serialize_tensor_bundle(
                                             request_id=request_id,
-                                            stage_kind="spec_verify_rollback",
-                                            tensors={},
+                                            stage_kind="spec_verify_in",
+                                            tensors={"hidden_states": hidden_arr},
                                             origin_ip=adv_ip,
                                             origin_port=origin_port,
                                             current_layer=self.shard_layer_end,
                                             total_layers=self.total_layers,
                                             metadata={
-                                                "target_kv_len": verified_kv_len,
+                                                "step_index": step_idx,
+                                                "max_tokens": max_tokens,
                                                 "total_layers": self.total_layers,
+                                                "draft_tokens": draft_tokens,
                                             },
                                             origin_peer_id=self.node_id,
                                             use_bfloat16_wire=False,
-                                            force_compression=False,
+                                            force_compression=(
+                                                compress_activations
+                                                and self.network_status != NetworkStatus.LAN_ONLY
+                                            ),
                                         )
-                                        await self.send_frame_to_peer(
-                                            peer=cand,
-                                            frame=rb_bundle,
-                                            timeout_seconds=10.0,
-                                            ack_timeout_seconds=10.0,
+                                        try:
+                                            await self.send_frame_to_peer(
+                                                peer=cand,
+                                                frame=spec_bundle,
+                                                timeout_seconds=15.0,
+                                                ack_timeout_seconds=step_timeout,
+                                            )
+                                            pipe_bytes_sent += len(spec_bundle)
+                                            spec_target_peer = cand
+                                            spec_timeout = step_timeout
+                                            if c_idx > 0:
+                                                spec_target_peer = self._promote_failover_peer(
+                                                    promoted_peer=cand,
+                                                    failed_peers=failed_spec_cands,
+                                                )
+                                            break
+                                        except (
+                                            TimeoutError,
+                                            asyncio.TimeoutError,
+                                            OSError,
+                                            RuntimeError,
+                                        ) as send_exc:
+                                            last_spec_err = send_exc
+                                            failed_spec_cands.append(cand)
+                                            logger.warning(
+                                                "Speculative send to %s (%s) failed at step %d (%s); trying backup...",
+                                                cand.peer_id,
+                                                cand.role.value,
+                                                step_idx,
+                                                send_exc,
+                                            )
+
+                                    if spec_target_peer is None:
+                                        spec_send_failed = True
+                                        logger.warning(
+                                            "All peers failed speculative send at step %d (%s); "
+                                            "rolling back Head KV cache and falling back to standard step.",
+                                            step_idx,
+                                            last_spec_err,
                                         )
-                                accepted_drafts = max(0, len(accepted) - 1)
-                                spec_tracker.record_step(len(draft_tokens), accepted_drafts)
-                                self.active_request_steps[request_id] = step_idx + len(accepted)
-                                hit_eos = False
-                                for tid, txt, t_eos in accepted:
-                                    emit_idx = pipe_tokens_emitted
-                                    pipe_tokens_emitted += 1
-                                    yield request_id, emit_idx, int(tid), str(txt), bool(t_eos)
-                                    token_ids.append(int(tid))
-                                    if bool(t_eos) or pipe_tokens_emitted >= max_tokens:
-                                        hit_eos = True
+                                    else:
+                                        spec_resp_frame = await asyncio.wait_for(
+                                            spec_queue.get(),
+                                            timeout=spec_timeout,
+                                        )
+                                        if isinstance(spec_resp_frame, InferenceErrorFrame):
+                                            raise RuntimeError(
+                                                "Speculative verification failed "
+                                                f"(status={spec_resp_frame.status_code}): "
+                                                f"{spec_resp_frame.detail}"
+                                            )
+                                except BaseException:
+                                    async with self.get_compute_lock():
+                                        await asyncio.to_thread(
+                                            self.model_runner.rollback_request_cache,
+                                            request_id,
+                                            pre_spec_kv_len,
+                                        )
+                                    raise
+                                finally:
+                                    self.pending_tensor_bundle_queues.pop(request_id, None)
+
+                                if spec_send_failed:
+                                    async with self.get_compute_lock():
+                                        await asyncio.to_thread(
+                                            self.model_runner.rollback_request_cache,
+                                            request_id,
+                                            pre_spec_kv_len,
+                                        )
+                                else:
+                                    assert spec_resp_frame is not None
+                                    assert spec_target_peer is not None
+                                    accepted = spec_resp_frame.metadata.get("accepted") or []
+                                    rollback_cnt = int(
+                                        spec_resp_frame.metadata.get("rollback_count", 0) or 0
+                                    )
+                                    verified_kv_len = int(
+                                        spec_resp_frame.metadata.get("verified_kv_len", 0) or 0
+                                    )
+                                    if rollback_cnt > 0:
+                                        async with self.get_compute_lock():
+                                            await asyncio.to_thread(
+                                                self.model_runner.rollback_request_cache,
+                                                request_id,
+                                                verified_kv_len,
+                                            )
+                                        # If middle peer exists before Tail, roll back intermediate layers too.
+                                        if spec_target_peer.shard_layer_end < (
+                                            self.total_layers - 1
+                                        ):
+                                            rb_middle_candidates = [
+                                                spec_target_peer,
+                                                *[
+                                                    c
+                                                    for c in self.find_candidate_peers_for_next_layer(
+                                                        self.shard_layer_end
+                                                    )
+                                                    if c.shard_layer_end
+                                                    < (self.total_layers - 1)
+                                                    and c.peer_id != spec_target_peer.peer_id
+                                                ],
+                                            ]
+                                            await self._send_spec_verify_rollback_to_candidates(
+                                                request_id=request_id,
+                                                candidates=rb_middle_candidates,
+                                                total_layers=self.total_layers,
+                                                metadata={
+                                                    "target_kv_len": verified_kv_len,
+                                                    "total_layers": self.total_layers,
+                                                },
+                                                origin_ip=None,
+                                                origin_port=origin_port,
+                                                origin_peer_id=self.node_id,
+                                            )
+                                    accepted_drafts = max(0, len(accepted) - 1)
+                                    spec_tracker.record_step(
+                                        len(draft_tokens), accepted_drafts
+                                    )
+                                    self.active_request_steps[request_id] = step_idx + len(
+                                        accepted
+                                    )
+                                    hit_eos = False
+                                    for tid, txt, t_eos in accepted:
+                                        emit_idx = pipe_tokens_emitted
+                                        pipe_tokens_emitted += 1
+                                        yield request_id, emit_idx, int(tid), str(txt), bool(t_eos)
+                                        token_ids.append(int(tid))
+                                        if bool(t_eos) or pipe_tokens_emitted >= max_tokens:
+                                            hit_eos = True
+                                            break
+                                    if hit_eos:
                                         break
-                                if hit_eos:
-                                    break
-                                continue
+                                    continue
 
                     mrope_positions: np.ndarray | None = None
                     non_causal_spans: list[tuple[int, int]] = []
@@ -5244,8 +5425,6 @@ class LocalNodeRuntime:
                     if is_eos:
                         break
             finally:
-                if "owned_spec_queue" in locals() and owned_spec_queue:
-                    self.pending_tensor_bundle_queues.pop(request_id, None)
                 if pipe_tokens_emitted > 0:
                     total_ms = round((time.perf_counter() - pipe_t0) * 1000.0, 2)
                     tps = round(pipe_tokens_emitted / max(0.001, total_ms / 1000.0), 2)
