@@ -78,6 +78,62 @@ def _resolve_local_prefill_chunk_tokens() -> int:
     return LOCAL_PREFILL_CHUNK_TOKENS
 
 
+def _resolve_prefill_chunk_ranges(
+    seq_len: int,
+    chunk_size: int,
+    non_causal_spans: Sequence[tuple[int, int]] | None,
+) -> list[tuple[int, int]]:
+    """Split `[0, seq_len)` into prefill chunks without splitting any `non_causal_spans` block."""
+    if seq_len <= 0:
+        return []
+    effective_chunk = max(1, int(chunk_size))
+    clamped: list[tuple[int, int]] = []
+    if non_causal_spans:
+        for raw_start, raw_end in non_causal_spans:
+            s = max(0, int(raw_start))
+            e = min(seq_len, int(raw_end))
+            if e > s:
+                clamped.append((s, e))
+    if not clamped:
+        return [
+            (offset, min(seq_len, offset + effective_chunk))
+            for offset in range(0, seq_len, effective_chunk)
+        ]
+
+    clamped.sort()
+    # Merge only strictly overlapping spans (s < prev_e); touching spans (s == prev_e)
+    # can safely be split at their shared boundary without breaking bidirectional attention.
+    merged: list[tuple[int, int]] = [clamped[0]]
+    for s, e in clamped[1:]:
+        prev_s, prev_e = merged[-1]
+        if s < prev_e:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+
+    ranges: list[tuple[int, int]] = []
+    offset = 0
+    span_idx = 0
+    n_spans = len(merged)
+    while offset < seq_len:
+        end = min(seq_len, offset + effective_chunk)
+        while span_idx < n_spans and merged[span_idx][1] <= offset:
+            span_idx += 1
+        probe = span_idx
+        while probe < n_spans and merged[probe][0] < end:
+            s, e = merged[probe]
+            if s < end < e:
+                # Snap back before the span when possible to bound chunk size; if the span
+                # starts at `offset` and exceeds `effective_chunk`, extend to `e` so the
+                # entire bidirectional vision block executes in one chunk.
+                end = s if s > offset else e
+                break
+            probe += 1
+        ranges.append((offset, end))
+        offset = end
+    return ranges
+
+
 def resolve_native_llama_n_ctx(max_ram_mb: int) -> int:
     """Resolve `llama_cpp` context window (`4096` default, `8192` when >= 8 GB RAM, or env override)."""
     raw_override = os.getenv("SHARDAI_LLAMA_N_CTX", "").strip()
@@ -1316,8 +1372,11 @@ class ShardModelRunner:
                 layer_types = getattr(self._hf_config, "layer_types", None)
                 chunk_outputs: list[torch.Tensor] = []
 
-                for offset in range(0, seq_len, chunk_size):
-                    chunk_hidden = hidden_states[:, offset : offset + chunk_size, :]
+                active_spans = non_causal_spans if (non_causal_spans and step_index == 0) else None
+                for offset, chunk_end in _resolve_prefill_chunk_ranges(
+                    seq_len, chunk_size, active_spans
+                ):
+                    chunk_hidden = hidden_states[:, offset:chunk_end, :]
                     chunk_seq_len = int(chunk_hidden.shape[1])
                     chunk_past_len = int(
                         session.past_key_values.get_seq_length(self.shard_layer_start)

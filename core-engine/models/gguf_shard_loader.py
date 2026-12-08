@@ -1785,6 +1785,8 @@ class GgufMLP(nn.Module):
             h_down = getattr(self.down_proj, "_ggml_handle", None)
             if (
                 engine is not None
+                and not getattr(engine, "is_closed", False)
+                and bool(getattr(getattr(engine, "_api", None), "has_silu_mul", False))
                 and getattr(self.up_proj, "_ggml_engine", None) is engine
                 and getattr(self.down_proj, "_ggml_engine", None) is engine
                 and h_gate is not None
@@ -1807,9 +1809,16 @@ class GgufMLP(nn.Module):
                     .to(device="cpu", dtype=torch.float32)
                     .contiguous()
                 )
-                out_np = engine.fused_swiglu_mlp(x_2d.numpy(), h_gate, h_up, h_down)
-                out_t = torch.from_numpy(out_np).reshape(*orig_shape[:-1], h_down.out_features)
-                return out_t.to(device=x.device, dtype=x.dtype)
+                try:
+                    out_np = engine.fused_swiglu_mlp(x_2d.numpy(), h_gate, h_up, h_down)
+                except RuntimeError as exc:
+                    logger.debug(
+                        "Native fused GGML SwiGLU failed (%s); falling back to modular MLP path.",
+                        exc,
+                    )
+                else:
+                    out_t = torch.from_numpy(out_np).reshape(*orig_shape[:-1], h_down.out_features)
+                    return out_t.to(device=x.device, dtype=x.dtype)
 
         return self.down_proj(self._activate(self.gate_proj(x)) * self.up_proj(x))
 
