@@ -129,6 +129,7 @@ async def test_send_frame_to_peer_returns_finite_float_for_quic_and_relay_and_va
     assert tcp_rtt == 12.5
     assert node.last_p2p_rtt_ms == 12.5
     assert node.p2p_throughput_mbps == 0.8
+    assert node._peer_rtt_ms["tcp-peer"] == 12.5
 
     # 2. Cached QUIC transport returning None falls back to 0.0 without corrupting metrics
     quic_peer = _make_peer("quic-peer", ticket="iroh-ticket-123")
@@ -143,6 +144,7 @@ async def test_send_frame_to_peer_returns_finite_float_for_quic_and_relay_and_va
     quic_rtt = await node.send_frame_to_peer(quic_peer, b"x" * 100, timeout_seconds=1.0)
     assert quic_rtt == 0.0
     assert node.last_p2p_rtt_ms == 12.5
+    assert "quic-peer" not in node._peer_rtt_ms
 
     # 3. Cached relay transport returning NaN falls back to 0.0 without corrupting metrics
     relay_peer = _make_peer("relay-peer")
@@ -156,3 +158,4 @@ async def test_send_frame_to_peer_returns_finite_float_for_quic_and_relay_and_va
     relay_rtt = await node.send_frame_to_peer(relay_peer, b"x" * 100, timeout_seconds=1.0)
     assert relay_rtt == 0.0
     assert node.last_p2p_rtt_ms == 12.5
+    assert "relay-peer" not in node._peer_rtt_ms

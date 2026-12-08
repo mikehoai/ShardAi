@@ -1388,7 +1388,7 @@ class LocalNodeRuntime:
             available_vram_mb=local_vram_mb,
             compute_tier=self.detect_local_compute_tier(),
             rtt_ms=0.0,
-            is_primary=True,
+            is_primary=(self.role == PeerRole.PRIMARY),
             is_entry=True,
             is_local=True,
         )
@@ -2727,11 +2727,14 @@ class LocalNodeRuntime:
     def _finalize_peer_send(
         self, peer_id: str, route: str, frame_bytes: int, rtt_ms: Any
     ) -> float:
-        """Cache route, record transfer metrics, and return a finite RTT in milliseconds."""
+        """Cache route, record transfer and peer RTT metrics, and return a finite RTT in ms."""
         self._set_cached_peer_route(peer_id, route)
         self._record_p2p_transfer_metrics(frame_bytes, rtt_ms)
         normalized_rtt = _normalize_rtt_ms(rtt_ms)
-        return 0.0 if normalized_rtt is None else normalized_rtt
+        if normalized_rtt is not None:
+            self.record_peer_rtt(peer_id, normalized_rtt)
+            return normalized_rtt
+        return 0.0
 
     def _resolve_active_p2p_transport(
         self,
