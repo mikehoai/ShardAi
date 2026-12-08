@@ -77,6 +77,8 @@ def _beacon_to_txt(
         "role": beacon.role,
         "announced_to_cloud": "1" if beacon.announced_to_cloud else "0",
     }
+    if beacon.seed_port is not None:
+        txt["seed_port"] = str(int(beacon.seed_port))
     normalized_modality = normalize_beacon_modality(beacon.modality)
     if normalized_modality is not None:
         txt["modality"] = normalized_modality
@@ -240,6 +242,11 @@ class ZeroconfLanDiscovery:
             "role": txt.get("role") or "primary",
             "modality": normalize_beacon_modality(txt.get("modality") or txt.get("mod")),
             "announced_to_cloud": txt.get("announced_to_cloud") == "1",
+            "seed_port": (
+                _safe_int(txt.get("seed_port"), 0) or None
+                if "seed_port" in txt
+                else None
+            ),
             "ip_address": _select_best_peer_ipv4(addresses),
             "source": "zeroconf",
         }

@@ -1,4 +1,5 @@
 import type {
+  ChatStreamProgressEvent,
   ChatTokenUsage,
   CheckRoomJoinRequest,
   CheckRoomJoinResponse,
@@ -190,6 +191,7 @@ export interface StreamChatCompletionOptions {
   model: string;
   messages: OpenAIChatMessagePayload[];
   onToken: (token: string) => void;
+  onProgress?: (progress: ChatStreamProgressEvent) => void;
   onUsage?: (usage: ChatTokenUsage) => void;
   onFinishReason?: (finishReason: string) => void;
   signal?: AbortSignal;
@@ -363,6 +365,34 @@ export async function streamChatCompletion(
     const lines = block.split(/\r?\n/);
     for (const rawLine of lines) {
       const line = rawLine.trim();
+      if (line.startsWith(":")) {
+        const commentBody = line.slice(1).trim();
+        if (commentBody.startsWith("shardai_progress ")) {
+          const jsonText = commentBody.slice("shardai_progress ".length).trim();
+          try {
+            const parsedProg: unknown = JSON.parse(jsonText);
+            if (typeof parsedProg === "object" && parsedProg !== null) {
+              const rec = parsedProg as Record<string, unknown>;
+              if (typeof rec.stage === "string" && typeof rec.message === "string") {
+                options.onProgress?.({
+                  stage: rec.stage,
+                  message: rec.message,
+                  ...(typeof rec.step === "number" ? { step: rec.step } : {}),
+                  ...(typeof rec.total_steps === "number"
+                    ? { total_steps: rec.total_steps }
+                    : {}),
+                  ...(typeof rec.eta_seconds === "number"
+                    ? { eta_seconds: rec.eta_seconds }
+                    : {}),
+                });
+              }
+            }
+          } catch {
+            // Ignore malformed SSE progress comment
+          }
+        }
+        continue;
+      }
       if (!line.startsWith("data:")) {
         continue;
       }

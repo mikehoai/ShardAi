@@ -12,9 +12,10 @@ Security & Architecture Notes:
 import asyncio
 import base64
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager, closing
 import dataclasses
+import hashlib
 import inspect
 import ipaddress
 import json
@@ -79,11 +80,28 @@ from models.media_generator import (
     prune_media_directory,
     resolve_safe_media_file,
 )
-from models.media_graph import detect_local_compute_tier
+from models.media_graph import build_media_execution_graph, detect_local_compute_tier
 from models.shard_runner import ShardModelRunner, messages_contain_image
-from models.vision_projector import extract_image_urls_and_template_messages
+from models.speculative import (
+    NgramDraftProposer,
+    SpeculativeSessionTracker,
+    resolve_speculative_mode,
+    verify_draft_tokens_greedy,
+)
+from models.vision_projector import (
+    extract_image_urls_and_template_messages,
+    requires_unsupported_sharded_vision_layout,
+)
 from p2p.discovery import ZEROCONF_AVAILABLE, is_zeroconf_enabled, zeroconf_discovery
 import p2p.mdns_discovery as _mdns_discovery
+from p2p.lan_seeder import (
+    LanModelSeeder,
+    LanSeedHttpServer,
+    SeedManifestResponse,
+    compute_lan_seed_token,
+    parse_http_range_header,
+    verify_lan_seed_token,
+)
 from p2p.mdns_discovery import (
     LanRoomBeacon,
     build_lan_beacon_auth_tokens_by_ip,
@@ -103,6 +121,7 @@ from p2p.serializer import (
     AUTO_INT8_WIRE_MIN_BYTES,
     MAX_P2P_MEDIA_STREAM_CHUNK_BYTES,
     MAX_PROXIED_TOKENS,
+    MAX_UNCOMPRESSED_TENSOR_BYTES,
     ActivationFrame,
     DecodedTokenFrame,
     InferenceErrorFrame,
@@ -143,6 +162,7 @@ from shard_engine.schemas import (
     CheckRoomJoinResponse,
     ComputeBackend,
     GenerateRequest,
+    InferenceTelemetrySummary,
     ModelCatalogResponse,
     ModelSourceType,
     NetworkMode,
@@ -165,6 +185,13 @@ from shard_engine.schemas import (
     normalize_model_modality,
     resolve_local_ipc_token,
     validate_room_id,
+)
+from shard_engine.planner import (
+    ClusterExecutionPlan,
+    ComputeTier,
+    NodeCapability,
+    compute_tier_weight,
+    plan_cluster_execution,
 )
 from shard_engine.tracker_client import (
     AnnounceAssignment,
@@ -796,6 +823,63 @@ def _lan_peers_for_room(
     return peers
 
 
+def _extract_lan_seed_urls(
+    beacons: list[dict[str, Any]],
+    *,
+    room_id: str,
+    self_node_id: str | None,
+    model_id: str | None,
+    is_private: bool = False,
+    room_key_hash: str | None = None,
+) -> list[str]:
+    """Return authenticated LAN seed base URLs (`http://ip:seed_port`) from room beacons."""
+    requires_private_auth = bool(is_private or room_key_hash is not None)
+    normalized_hash = (
+        room_key_hash.strip()
+        if isinstance(room_key_hash, str) and room_key_hash.strip()
+        else None
+    )
+    if requires_private_auth and normalized_hash is None:
+        return []
+
+    target_room = room_id.strip() or "public"
+    target_model = _normalize_model_key(model_id)
+    urls: list[str] = []
+    seen_peers: set[str] = set()
+    for beacon in beacons:
+        if not isinstance(beacon, Mapping):
+            continue
+        raw_peer_id = beacon.get("node_id")
+        peer_id = raw_peer_id.strip() if isinstance(raw_peer_id, str) else ""
+        raw_room = beacon.get("room_id")
+        beacon_room = raw_room.strip() if isinstance(raw_room, str) and raw_room.strip() else "public"
+        raw_model = beacon.get("model")
+        beacon_model = _normalize_model_key(raw_model if isinstance(raw_model, str) else None)
+        if not peer_id or peer_id == self_node_id or peer_id in seen_peers or beacon_room != target_room:
+            continue
+        if target_model:
+            if beacon_model and beacon_model != target_model:
+                continue
+            if not beacon_model and beacon_room == "public":
+                continue
+        if requires_private_auth:
+            assert normalized_hash is not None
+            if not verify_lan_beacon_auth_token(dict(beacon), normalized_hash):
+                continue
+        elif bool(beacon.get("is_private", False)):
+            continue
+
+        raw_seed_port = beacon.get("seed_port")
+        seed_port = _safe_beacon_int(raw_seed_port, default=0, minimum=0, maximum=65535)
+        ip = _mdns_discovery.normalize_canonical_ip(str(beacon.get("ip_address") or ""))
+        if seed_port <= 0 or ip is None:
+            continue
+        seen_peers.add(peer_id)
+        host_fmt = f"[{ip}]" if ":" in ip else ip
+        urls.append(f"http://{host_fmt}:{seed_port}")
+    return urls
+
+
 def _first_uncovered_layer(peers: list[PeerNodeInfo], total_layers: int) -> int | None:
     """Return the first model layer not hosted by any LAN peer (None if fully covered)."""
     covered: set[int] = set()
@@ -1012,6 +1096,10 @@ class LocalNodeRuntime:
         self.model_fingerprint: str | None = None
         self._active_start_request: StartNodeRequest | None = None
         self._active_max_layers_can_hold: int = 0
+        self.last_cluster_plan: ClusterExecutionPlan | None = None
+        self.is_entry_only: bool = False
+        self._lan_seed_server: LanSeedHttpServer | None = None
+        self.lan_seed_port: int | None = None
         self._last_heartbeat_at: float = 0.0
         self._coverage_poll_task: asyncio.Task[None] | None = None
         self.memory_manager: ShardMemoryManager = ShardMemoryManager()
@@ -1060,6 +1148,7 @@ class LocalNodeRuntime:
         self.last_p2p_rtt_ms: float | None = None
         self.p2p_throughput_mbps: float | None = None
         self.room_total_shared_ram_gb: float = 0.0
+        self.last_inference_telemetry: InferenceTelemetrySummary | None = None
         self.native_stream_queue_maxsize: int = NATIVE_STREAM_QUEUE_MAXSIZE
         self.native_cancel_wait_timeout_seconds: float = (
             NATIVE_STREAM_CANCEL_JOIN_TIMEOUT_SECONDS
@@ -1072,6 +1161,7 @@ class LocalNodeRuntime:
         self._lifecycle_lock: asyncio.Lock | None = None
         self._lifecycle_lock_loop: asyncio.AbstractEventLoop | None = None
         self._last_ondemand_peer_refresh_at: float = 0.0
+        self._peer_rtt_ms: dict[str, float] = {}
         self._ondemand_peer_refresh_lock: asyncio.Lock | None = None
         self._ondemand_peer_refresh_lock_loop: asyncio.AbstractEventLoop | None = None
         self.tracker_client: SignalingTrackerClient = SignalingTrackerClient(
@@ -1198,10 +1288,17 @@ class LocalNodeRuntime:
             return False
         return len(raw_bytes) >= AUTO_BF16_WIRE_MIN_BYTES and (len(raw_bytes) % 4) == 0
 
-    def _should_use_int8_wire(self, raw_bytes: bytes) -> bool:
+    def _should_use_int8_wire(
+        self,
+        raw_bytes: bytes,
+        *,
+        step_index: int | None = None,
+    ) -> bool:
         """Return True when hidden-state tensors should use per-row symmetric INT8 encoding."""
         mode = os.getenv("SHARDAI_WIRE_QUANT", "auto").strip().lower()
         if mode in {"fp32", "bf16", "off", "false", "0"}:
+            return False
+        if mode == "auto" and step_index == 0:
             return False
         if os.getenv("SHARDAI_WIRE_BF16", "true").lower() != "true" and mode == "auto":
             return False
@@ -1226,6 +1323,112 @@ class LocalNodeRuntime:
         port: int = int(os.getenv("SHARDAI_ENGINE_PORT", "8000"))
         return f"http://127.0.0.1:{port}/v1"
 
+    def record_peer_rtt(self, peer_id: str, rtt_ms: float) -> None:
+        """Record an exponentially smoothed peer RTT latency sample in milliseconds."""
+        if not peer_id or rtt_ms < 0:
+            return
+        prev = self._peer_rtt_ms.get(peer_id)
+        smoothed = float(rtt_ms) if prev is None else (0.7 * prev + 0.3 * float(rtt_ms))
+        self._peer_rtt_ms[peer_id] = round(smoothed, 3)
+
+    def detect_local_compute_tier(self) -> ComputeTier:
+        """Detect the active compute tier ('cuda', 'mps', or 'cpu') for this node."""
+        runner = getattr(self, "model_runner", None)
+        if runner is not None:
+            dev = str(getattr(runner, "device", "") or "").lower()
+            if "cuda" in dev:
+                return "cuda"
+            if "mps" in dev or bool(getattr(runner, "using_metal_offload", False)):
+                return "mps"
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                return "cuda"
+            mps_backend = getattr(torch.backends, "mps", None)
+            if mps_backend is not None and mps_backend.is_available():
+                return "mps"
+        except Exception:
+            pass
+        return "cpu"
+
+    def build_cluster_plan(
+        self,
+        total_layers: int | None = None,
+        per_layer_ram_gb: float = 0.25,
+        head_overhead_gb: float = 0.0,
+    ) -> ClusterExecutionPlan:
+        """Build a masterless symmetric ClusterExecutionPlan for the active room."""
+        resolved_layers = int(total_layers or self.total_layers or 0)
+        if resolved_layers <= 0:
+            resolved_layers = max(1, int(self.shard_layer_end or 0))
+        local_id = self.node_id or f"local:{self.p2p_listen_port or 49152}"
+        local_ram_gb = float(
+            getattr(self, "allocated_ram_gb", 0.0)
+            or getattr(self._active_start_request, "ram_gb", 0.0)
+            or (
+                float(getattr(self._active_start_request, "max_ram_mb", 0) or 0) / 1024.0
+                if self._active_start_request is not None
+                else 0.0
+            )
+            or 0.0
+        )
+        local_vram_mb = int(
+            getattr(self, "vram_mb", 0)
+            or getattr(self._active_start_request, "vram_mb", 0)
+            or 0
+        )
+        local_cap = NodeCapability(
+            node_id=local_id,
+            available_ram_gb=local_ram_gb,
+            available_vram_mb=local_vram_mb,
+            compute_tier=self.detect_local_compute_tier(),
+            rtt_ms=0.0,
+            is_primary=True,
+            is_entry=True,
+            is_local=True,
+        )
+        caps: list[NodeCapability] = [local_cap]
+        seen_ids: set[str] = {local_id}
+        for peer in self.peers:
+            if peer.peer_id in seen_ids:
+                continue
+            seen_ids.add(peer.peer_id)
+            peer_ram = float(getattr(peer, "available_ram_gb", 0.0) or 0.0)
+            if peer_ram <= 0.0 and getattr(peer, "available_vram_mb", 0):
+                peer_ram = round(float(peer.available_vram_mb) / 1024.0, 3)
+            peer_tier_raw = getattr(peer, "compute_tier", None) or (
+                "cuda" if int(getattr(peer, "available_vram_mb", 0) or 0) >= 4096 else "cpu"
+            )
+            peer_tier: ComputeTier = (
+                peer_tier_raw if peer_tier_raw in ("cuda", "mps", "cpu") else "cpu"
+            )
+            peer_rtt = (
+                peer.rtt_ms
+                if getattr(peer, "rtt_ms", None) is not None
+                else self._peer_rtt_ms.get(peer.peer_id)
+            )
+            caps.append(
+                NodeCapability(
+                    node_id=peer.peer_id,
+                    available_ram_gb=peer_ram,
+                    available_vram_mb=int(getattr(peer, "available_vram_mb", 0) or 0),
+                    compute_tier=peer_tier,
+                    rtt_ms=peer_rtt,
+                    is_primary=(peer.role == PeerRole.PRIMARY),
+                    is_entry=False,
+                    is_local=False,
+                )
+            )
+        return plan_cluster_execution(
+            model_id=self.model_id or "",
+            capabilities=caps,
+            total_layers=resolved_layers,
+            per_layer_ram_gb=per_layer_ram_gb,
+            head_overhead_gb=head_overhead_gb,
+            entry_node_id=local_id,
+        )
+
     def find_candidate_peers_for_next_layer(
         self, completed_layer: int
     ) -> list[PeerNodeInfo]:
@@ -1240,12 +1443,21 @@ class LocalNodeRuntime:
             covering = [p for p in self.peers if p.shard_layer_start > completed_layer]
 
         # Prioritize role == "primary" (0) over role == "backup" (1), then break ties
-        # by hardware available VRAM/unified memory descending.
+        # by lowest measured RTT within the same tier, compute tier, and available VRAM.
+        def _effective_rtt(peer: PeerNodeInfo) -> float:
+            if getattr(peer, "rtt_ms", None) is not None:
+                return float(peer.rtt_ms)  # type: ignore[arg-type]
+            if peer.peer_id in self._peer_rtt_ms:
+                return self._peer_rtt_ms[peer.peer_id]
+            return 9999.0
+
         covering.sort(
             key=lambda p: (
                 0 if p.role == PeerRole.PRIMARY else 1,
                 p.shard_layer_start,
+                _effective_rtt(p),
                 -p.shard_layer_end,
+                -compute_tier_weight(getattr(p, "compute_tier", None)),
                 -float(getattr(p, "available_vram_mb", 0) or 0),
             )
         )
@@ -1544,7 +1756,14 @@ class LocalNodeRuntime:
                 "Node reached maximum concurrent tensor bundle capacity."
             )
 
-        if frame.stage_kind not in {"text_encode_out", "dit_block_hop", "vae_decode_in"}:
+        if frame.stage_kind not in {
+            "text_encode_out",
+            "dit_block_hop",
+            "vae_decode_in",
+            "vlm_prefill_hop",
+            "spec_verify_in",
+            "spec_verify_rollback",
+        }:
             raise RuntimeError(f"Unsupported TENSOR_BUNDLE stage_kind: {frame.stage_kind}")
 
         media_stages = set(getattr(self.model_runner, "media_stages", []) or [])
@@ -1748,6 +1967,250 @@ class LocalNodeRuntime:
                     target_peer_id=frame.origin_peer_id,
                 )
                 return
+            if frame.stage_kind == "vlm_prefill_hop":
+                hidden_arr = np.asarray(frame.tensors["hidden_states"], dtype=np.float32)
+                hidden_shape = (int(hidden_arr.shape[0]), int(hidden_arr.shape[1]))
+                mrope_arr = frame.tensors.get("mrope_positions")
+                raw_spans = frame.metadata.get("non_causal_spans") or []
+                spans: list[tuple[int, int]] = [
+                    (int(s[0]), int(s[1]))
+                    for s in raw_spans
+                    if isinstance(s, (list, tuple)) and len(s) == 2
+                ]
+                bundle_step = int(frame.metadata.get("step_index", 0) or 0)
+                bundle_max_tokens = int(frame.metadata.get("max_tokens", 16) or 16)
+                bundle_temp = float(frame.metadata.get("temperature", 0.7))
+                bundle_total_layers = int(frame.metadata.get("total_layers") or self.total_layers)
+
+                async with self.get_compute_lock():
+                    out_bytes, out_shape = await asyncio.to_thread(
+                        runner.forward_pass,
+                        hidden_arr.tobytes(),
+                        shape=hidden_shape,
+                        request_id=frame.request_id,
+                        step_index=bundle_step,
+                        mrope_positions=mrope_arr,
+                        non_causal_spans=spans,
+                    )
+
+                completed_layer = self.shard_layer_end
+                is_final_layer = completed_layer >= (bundle_total_layers - 1)
+                next_peer = None if is_final_layer else self.find_next_hop_peer(completed_layer)
+                if is_final_layer or (not runner.is_real_model and next_peer is None):
+                    async with self.get_compute_lock():
+                        token_id, token_text, is_eos = await asyncio.to_thread(
+                            runner.decode_final_layer_to_token,
+                            out_bytes,
+                            step_index=bundle_step,
+                            max_tokens=bundle_max_tokens,
+                            request_id=frame.request_id,
+                            temperature=bundle_temp,
+                        )
+                    token_packet = serialize_decoded_token(
+                        request_id=frame.request_id,
+                        step_index=bundle_step,
+                        token_id=token_id,
+                        token_text=token_text,
+                        is_eos=is_eos,
+                    )
+                    await self._send_to_endpoint(
+                        ip=frame.origin_ip,
+                        port=frame.origin_port,
+                        frame=token_packet,
+                        target_peer_id=frame.origin_peer_id,
+                    )
+                    return
+                if next_peer is not None:
+                    next_candidates = self.find_candidate_peers_for_next_layer(completed_layer)
+                    fwd_tensors: dict[str, np.ndarray] = {
+                        "hidden_states": np.frombuffer(out_bytes, dtype=np.float32)
+                        .reshape(out_shape)
+                        .copy()
+                    }
+                    if mrope_arr is not None:
+                        fwd_tensors["mrope_positions"] = np.asarray(mrope_arr, dtype=np.int64)
+                    fwd_bytes = serialize_tensor_bundle(
+                        request_id=frame.request_id,
+                        stage_kind="vlm_prefill_hop",
+                        tensors=fwd_tensors,
+                        origin_ip=frame.origin_ip,
+                        origin_port=frame.origin_port,
+                        current_layer=completed_layer,
+                        total_layers=bundle_total_layers,
+                        metadata=dict(frame.metadata),
+                        origin_peer_id=frame.origin_peer_id,
+                        use_bfloat16_wire=self._should_use_bf16_wire(out_bytes),
+                        force_compression=(self.network_status != NetworkStatus.LAN_ONLY),
+                    )
+                    last_err: Exception | None = None
+                    for cand in next_candidates:
+                        try:
+                            await self.send_frame_to_peer(
+                                peer=cand,
+                                frame=fwd_bytes,
+                                timeout_seconds=15.0,
+                                ack_timeout_seconds=self.resolve_step_timeout(
+                                    bundle_step, len(next_candidates), cand.peer_id
+                                ),
+                            )
+                            return
+                        except Exception as exc:
+                            last_err = exc
+                    raise RuntimeError(
+                        f"All downstream peers failed vlm_prefill_hop: {last_err}"
+                    )
+                return
+            if frame.stage_kind == "spec_verify_rollback":
+                target_kv_len = int(frame.metadata.get("target_kv_len", 0) or 0)
+                async with self.get_compute_lock():
+                    await asyncio.to_thread(
+                        runner.rollback_request_cache,
+                        frame.request_id,
+                        target_kv_len,
+                    )
+                completed_layer = self.shard_layer_end
+                total_layers = int(frame.metadata.get("total_layers") or self.total_layers)
+                if completed_layer < (total_layers - 1):
+                    next_candidates = self.find_candidate_peers_for_next_layer(completed_layer)
+                    # Tail already rolled back before returning `spec_verify_out`; only forward
+                    # rollback down to additional intermediate Middle peers.
+                    middle_candidates = [
+                        c for c in next_candidates if c.shard_layer_end < (total_layers - 1)
+                    ]
+                    if middle_candidates:
+                        fwd_rb = serialize_tensor_bundle(
+                            request_id=frame.request_id,
+                            stage_kind="spec_verify_rollback",
+                            tensors={},
+                            origin_ip=frame.origin_ip,
+                            origin_port=frame.origin_port,
+                            current_layer=completed_layer,
+                            total_layers=total_layers,
+                            metadata=dict(frame.metadata),
+                            origin_peer_id=frame.origin_peer_id,
+                            use_bfloat16_wire=False,
+                            force_compression=False,
+                        )
+                        await self.send_frame_to_peer(
+                            peer=middle_candidates[0],
+                            frame=fwd_rb,
+                            timeout_seconds=10.0,
+                            ack_timeout_seconds=10.0,
+                        )
+                return
+            if frame.stage_kind == "spec_verify_in":
+                hidden_arr = np.asarray(frame.tensors["hidden_states"], dtype=np.float32)
+                hidden_shape = (int(hidden_arr.shape[0]), int(hidden_arr.shape[1]))
+                bundle_step = int(frame.metadata.get("step_index", 0) or 0)
+                bundle_max_tokens = int(frame.metadata.get("max_tokens", 16) or 16)
+                bundle_total_layers = int(frame.metadata.get("total_layers") or self.total_layers)
+                draft_tokens = [int(t) for t in (frame.metadata.get("draft_tokens") or [])]
+
+                async with self.get_compute_lock():
+                    out_bytes, out_shape = await asyncio.to_thread(
+                        runner.forward_pass,
+                        hidden_arr.tobytes(),
+                        shape=hidden_shape,
+                        request_id=frame.request_id,
+                        step_index=bundle_step,
+                    )
+
+                completed_layer = self.shard_layer_end
+                is_final_layer = completed_layer >= (bundle_total_layers - 1)
+                if is_final_layer:
+                    async with self.get_compute_lock():
+                        kv_after = runner.get_request_kv_length(frame.request_id)
+                        preds = await asyncio.to_thread(
+                            runner.decode_multi_step_tokens,
+                            out_bytes,
+                            out_shape,
+                            step_index=bundle_step,
+                            max_tokens=bundle_max_tokens,
+                            request_id=frame.request_id,
+                        )
+                        verified_raw, rollback_count = verify_draft_tokens_greedy(
+                            draft_tokens,
+                            preds,
+                            eos_token_ids=getattr(runner, "_eos_token_ids", set()),
+                        )
+                        verified_kv_len = max(0, kv_after - rollback_count)
+                        if rollback_count > 0:
+                            await asyncio.to_thread(
+                                runner.rollback_request_cache,
+                                frame.request_id,
+                                verified_kv_len,
+                            )
+                        committed = await asyncio.to_thread(
+                            runner.commit_verified_tokens,
+                            frame.request_id,
+                            verified_raw,
+                            step_index=bundle_step,
+                        )
+
+                    resp_bytes = serialize_tensor_bundle(
+                        request_id=frame.request_id,
+                        stage_kind="spec_verify_out",
+                        tensors={},
+                        origin_ip=frame.origin_ip,
+                        origin_port=frame.origin_port,
+                        current_layer=completed_layer,
+                        total_layers=bundle_total_layers,
+                        metadata={
+                            "accepted": [[int(t), txt, bool(eos)] for t, txt, eos in committed],
+                            "rollback_count": int(rollback_count),
+                            "verified_kv_len": int(verified_kv_len),
+                            "draft_count": len(draft_tokens),
+                        },
+                        origin_peer_id=self.node_id,
+                        is_response=True,
+                        use_bfloat16_wire=False,
+                        force_compression=False,
+                    )
+                    await self._send_to_endpoint(
+                        ip=frame.origin_ip,
+                        port=frame.origin_port,
+                        frame=resp_bytes,
+                        timeout_seconds=15.0,
+                        ack_timeout_seconds=20.0,
+                        target_peer_id=frame.origin_peer_id,
+                    )
+                    return
+
+                next_candidates = self.find_candidate_peers_for_next_layer(completed_layer)
+                if next_candidates:
+                    fwd_spec = serialize_tensor_bundle(
+                        request_id=frame.request_id,
+                        stage_kind="spec_verify_in",
+                        tensors={
+                            "hidden_states": np.frombuffer(out_bytes, dtype=np.float32)
+                            .reshape(out_shape)
+                            .copy()
+                        },
+                        origin_ip=frame.origin_ip,
+                        origin_port=frame.origin_port,
+                        current_layer=completed_layer,
+                        total_layers=bundle_total_layers,
+                        metadata=dict(frame.metadata),
+                        origin_peer_id=frame.origin_peer_id,
+                        use_bfloat16_wire=self._should_use_bf16_wire(out_bytes),
+                        force_compression=(self.network_status != NetworkStatus.LAN_ONLY),
+                    )
+                    last_err = None
+                    for cand in next_candidates:
+                        try:
+                            await self.send_frame_to_peer(
+                                peer=cand,
+                                frame=fwd_spec,
+                                timeout_seconds=15.0,
+                                ack_timeout_seconds=self.resolve_step_timeout(
+                                    bundle_step, len(next_candidates), cand.peer_id
+                                ),
+                            )
+                            return
+                        except Exception as exc:
+                            last_err = exc
+                    raise RuntimeError(f"All downstream peers failed spec_verify_in: {last_err}")
+                return
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1779,9 +2242,49 @@ class LocalNodeRuntime:
         num_frames: int | None = None,
         guidance_scale: float | None = None,
         stop_event: threading.Event | None = None,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> GeneratedMediaArtifact:
         """Run distributed multi-peer media generation or single-node fallback if Head owns all stages."""
         assert self.model_runner is not None
+        media_kind_label = str(getattr(self.model_runner, "media_kind", None) or "image")
+        denoise_t0 = time.perf_counter()
+
+        def _emit_media_progress(evt: dict[str, Any]) -> None:
+            if on_progress is None:
+                return
+            try:
+                on_progress(evt)
+            except Exception:
+                pass
+
+        def _step_progress_cb(cur_step: int, total_steps: int) -> None:
+            safe_cur = max(1, int(cur_step))
+            safe_total = max(safe_cur, int(total_steps))
+            elapsed_s = max(0.001, time.perf_counter() - denoise_t0)
+            eta_s = round(max(0.0, (safe_total - safe_cur) * (elapsed_s / safe_cur)), 1)
+            _emit_media_progress(
+                {
+                    "stage": "media_denoise",
+                    "message": (
+                        f"Generating {media_kind_label} — step {safe_cur}/{safe_total} "
+                        f"(~{eta_s:.1f}s remaining)"
+                    ),
+                    "step": safe_cur,
+                    "total_steps": safe_total,
+                    "eta_seconds": eta_s,
+                }
+            )
+
+        _emit_media_progress(
+            {
+                "stage": "media_prepare",
+                "message": f"Preparing {media_kind_label} pipeline & encoding prompt...",
+                "step": 0,
+                "total_steps": None,
+                "eta_seconds": None,
+            }
+        )
+
         media_stages = set(getattr(self.model_runner, "media_stages", []) or [])
         next_peer = self.find_next_hop_peer(self.shard_layer_end)
         owns_all_stages = (
@@ -1794,17 +2297,26 @@ class LocalNodeRuntime:
         )
         if owns_all_stages:
             async with self.get_compute_lock():
+                gen_kw: dict[str, Any] = {
+                    "prompt": prompt,
+                    "negative_prompt": negative_prompt,
+                    "input_image_urls": input_image_urls,
+                    "width": width,
+                    "height": height,
+                    "num_inference_steps": num_inference_steps,
+                    "num_frames": num_frames,
+                    "guidance_scale": guidance_scale,
+                    "stop_event": stop_event,
+                }
+                try:
+                    gen_sig = inspect.signature(self.model_runner.generate_media).parameters
+                    if "on_step" in gen_sig:
+                        gen_kw["on_step"] = _step_progress_cb
+                except (TypeError, ValueError):
+                    pass
                 return await asyncio.to_thread(
                     self.model_runner.generate_media,
-                    prompt=prompt,
-                    negative_prompt=negative_prompt,
-                    input_image_urls=input_image_urls,
-                    width=width,
-                    height=height,
-                    num_inference_steps=num_inference_steps,
-                    num_frames=num_frames,
-                    guidance_scale=guidance_scale,
-                    stop_event=stop_event,
+                    **gen_kw,
                 )
 
         bundle_request_id = request_id
@@ -1837,12 +2349,21 @@ class LocalNodeRuntime:
                     hop_cb = self._build_remote_dit_hop_callback(
                         loop, timeout_seconds=media_timeout
                     )
+                    denoise_kw: dict[str, Any] = {
+                        "remote_block_hop": hop_cb,
+                        "stop_event": stop_event,
+                    }
+                    try:
+                        dn_sig = inspect.signature(self.model_runner.run_media_denoise).parameters
+                        if "on_step" in dn_sig:
+                            denoise_kw["on_step"] = _step_progress_cb
+                    except (TypeError, ValueError):
+                        pass
                     latents_tensors, denoise_meta = await asyncio.to_thread(
                         self.model_runner.run_media_denoise,
                         cond_tensors,
                         te_meta,
-                        remote_block_hop=hop_cb,
-                        stop_event=stop_event,
+                        **denoise_kw,
                     )
                     if "vae_decode" in media_stages:
                         return await asyncio.to_thread(
@@ -3062,6 +3583,11 @@ class LocalNodeRuntime:
                 len(next_candidates),
                 next_candidates[0].peer_id if next_candidates else None,
             )
+            lan_uncongested = (
+                self.network_status == NetworkStatus.LAN_ONLY
+                and not congestion_monitor.is_congested
+                and os.getenv("SHARDAI_FORCE_LAN_COMPRESSION", "false").lower() != "true"
+            )
             next_frame_bytes: bytes = serialize_activation_tensor(
                 tensor_data=output_tensor_bytes,
                 shape=output_shape,
@@ -3073,10 +3599,12 @@ class LocalNodeRuntime:
                 step_index=frame.step_index,
                 max_tokens=frame.max_tokens,
                 network_congested=congestion_monitor.is_congested,
-                force_compression=True,
+                force_compression=not lan_uncongested,
                 temperature=frame.temperature,
                 use_bfloat16_wire=self._should_use_bf16_wire(output_tensor_bytes),
-                use_int8_wire=self._should_use_int8_wire(output_tensor_bytes),
+                use_int8_wire=self._should_use_int8_wire(
+                    output_tensor_bytes, step_index=frame.step_index
+                ),
                 origin_peer_id=frame.origin_peer_id,
             )
             await self.send_with_failover(
@@ -3975,6 +4503,11 @@ class LocalNodeRuntime:
         finally:
             self.pending_proxy_queues.pop(proxy_request_id, None)
 
+    def _record_inference_telemetry(self, summary: InferenceTelemetrySummary) -> None:
+        """Store and log structured latency/throughput telemetry for the latest completed request."""
+        self.last_inference_telemetry = summary
+        logger.info("INFERENCE_TELEMETRY %s", summary.model_dump_json())
+
     async def stream_p2p_pipeline_tokens(
         self,
         prompt: str,
@@ -3985,6 +4518,7 @@ class LocalNodeRuntime:
         stop_event: threading.Event | None = None,
         media_params: dict[str, Any] | None = None,
         _is_proxied_request: bool = False,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> AsyncIterator[tuple[str, int, int, str, bool]]:
         """Execute distributed P2P pipeline inference and yield `(request_id, step, token_id, text, is_eos)`."""
         has_images: bool = messages_contain_image(messages)
@@ -4060,12 +4594,34 @@ class LocalNodeRuntime:
                 )
                 num_frames = media_params.get("num_frames") if media_params else None
 
+                recorded_media_steps = [0]
+
+                def _media_progress_wrapper(evt: dict[str, Any]) -> None:
+                    if evt.get("stage") == "media_denoise":
+                        total_st = evt.get("total_steps") or evt.get("step") or 0
+                        recorded_media_steps[0] = max(recorded_media_steps[0], int(total_st))
+                    if on_progress is not None:
+                        on_progress(evt)
+
+                media_stages_set = set(getattr(self.model_runner, "media_stages", []) or [])
+                media_mode: Literal["solo_media", "stage_sharded"] = (
+                    "solo_media"
+                    if (
+                        {"text_encode", "denoise", "vae_decode"}.issubset(media_stages_set)
+                        or next_peer_initial is None
+                        or self.shard_layer_end >= (self.total_layers - 1)
+                    )
+                    else "stage_sharded"
+                )
+
                 if media_params is not None:
                     step_idx = 0
                     for item_idx in range(count):
                         if stop_event is not None and stop_event.is_set():
                             return
                         item_req_id = request_id if item_idx == 0 else str(uuid.uuid4())
+                        recorded_media_steps[0] = 0
+                        media_t0 = time.perf_counter()
                         artifact = await self._execute_distributed_media_generation(
                             request_id=item_req_id,
                             prompt=prompt,
@@ -4077,6 +4633,21 @@ class LocalNodeRuntime:
                             num_frames=num_frames,
                             guidance_scale=guidance_scale,
                             stop_event=stop_event,
+                            on_progress=_media_progress_wrapper if on_progress is not None else None,
+                        )
+                        media_elapsed_s = max(0.001, time.perf_counter() - media_t0)
+                        used_steps = recorded_media_steps[0] or (int(steps) if steps else 0)
+                        self._record_inference_telemetry(
+                            InferenceTelemetrySummary(
+                                request_id=item_req_id,
+                                kind="video" if artifact.media_kind == "video" else "image",
+                                mode=media_mode,
+                                ttft_ms=round(media_elapsed_s * 1000.0, 2),
+                                total_elapsed_ms=round(media_elapsed_s * 1000.0, 2),
+                                media_steps=used_steps or None,
+                                sec_per_step=round(media_elapsed_s / used_steps, 3) if used_steps > 0 else None,
+                                peak_allocated_ram_mb=self.memory_manager.allocated_ram_mb,
+                            )
                         )
                         raw_bytes, file_size = _read_bounded_p2p_media_bytes(
                             artifact.file_path
@@ -4122,11 +4693,27 @@ class LocalNodeRuntime:
                         step_idx += 1
                     return
 
+                media_t0 = time.perf_counter()
                 artifact = await self._execute_distributed_media_generation(
                     request_id=request_id,
                     prompt=prompt,
                     input_image_urls=ref_image_urls or None,
                     stop_event=stop_event,
+                    on_progress=_media_progress_wrapper,
+                )
+                media_elapsed_s = max(0.001, time.perf_counter() - media_t0)
+                used_steps = recorded_media_steps[0]
+                self._record_inference_telemetry(
+                    InferenceTelemetrySummary(
+                        request_id=request_id,
+                        kind="video" if artifact.media_kind == "video" else "image",
+                        mode=media_mode,
+                        ttft_ms=round(media_elapsed_s * 1000.0, 2),
+                        total_elapsed_ms=round(media_elapsed_s * 1000.0, 2),
+                        media_steps=used_steps or None,
+                        sec_per_step=round(media_elapsed_s / used_steps, 3) if used_steps > 0 else None,
+                        peak_allocated_ram_mb=self.memory_manager.allocated_ram_mb,
+                    )
                 )
                 if _is_proxied_request:
                     raw_bytes, file_size = _read_bounded_p2p_media_bytes(
@@ -4176,6 +4763,19 @@ class LocalNodeRuntime:
             self.pending_token_queues[request_id] = token_queue
             self.active_request_steps[request_id] = 0
             if self.model_runner.has_native_llama and next_peer_initial is None:
+                native_t0 = time.perf_counter()
+                native_ttft_ms: float | None = None
+                native_tokens_emitted = 0
+                if has_images and on_progress is not None:
+                    on_progress(
+                        {
+                            "stage": "vision_encode",
+                            "message": "Encoding visual attachment(s) & prefilling context...",
+                            "step": 0,
+                            "total_steps": 1,
+                            "eta_seconds": None,
+                        }
+                    )
                 try:
                     async with aclosing(
                         self._stream_native_async(
@@ -4188,16 +4788,46 @@ class LocalNodeRuntime:
                     ) as native_stream:
                         async for step_idx, token_text, is_eos in native_stream:
                             self.active_request_steps[request_id] = step_idx
+                            if token_text or is_eos:
+                                if native_ttft_ms is None:
+                                    native_ttft_ms = round(
+                                        (time.perf_counter() - native_t0) * 1000.0, 2
+                                    )
+                                if token_text:
+                                    native_tokens_emitted += 1
                             yield request_id, step_idx, 0, token_text, is_eos
                             if is_eos:
                                 break
                 finally:
+                    if native_tokens_emitted > 0:
+                        total_ms = round((time.perf_counter() - native_t0) * 1000.0, 2)
+                        tps = round(
+                            native_tokens_emitted / max(0.001, total_ms / 1000.0), 2
+                        )
+                        self._record_inference_telemetry(
+                            InferenceTelemetrySummary(
+                                request_id=request_id,
+                                kind="vision" if has_images else "text",
+                                mode="solo_native",
+                                ttft_ms=native_ttft_ms,
+                                total_elapsed_ms=total_ms,
+                                completion_tokens=native_tokens_emitted,
+                                tokens_per_sec=tps,
+                                peak_allocated_ram_mb=self.memory_manager.allocated_ram_mb,
+                            )
+                        )
                     self.pending_token_queues.pop(request_id, None)
                     self.active_request_steps.pop(request_id, None)
                     if self.model_runner is not None:
                         self.model_runner.release_request_cache(request_id)
                 return
 
+            pipe_t0 = time.perf_counter()
+            pipe_ttft_ms: float | None = None
+            pipe_tokens_emitted = 0
+            pipe_bytes_sent = 0
+            prompt_token_count = 0
+            use_sharded_vision_prefill = False
             try:
                 use_sharded_vision_prefill = bool(
                     has_images
@@ -4213,6 +4843,25 @@ class LocalNodeRuntime:
                             "into text-only sharded token IDs."
                         ),
                     )
+                if (
+                    has_images
+                    and use_sharded_vision_prefill
+                    and (
+                        next_peer_initial is not None
+                        or not (self.shard_layer_start == 0 and self.shard_layer_end >= (self.total_layers - 1))
+                    )
+                    and getattr(self.model_runner, "requires_unsupported_sharded_vision_layout", False)
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"Model '{self.model_id}' requires spatial M-RoPE / bidirectional vision "
+                            "attention, which is temporarily disabled in multi-node sharded mode to "
+                            "prevent corrupted outputs and hangs. Run this model in Solo mode on a "
+                            "node with sufficient RAM, or switch to a compact Vision model "
+                            "(e.g. Qwen3-VL 8B or Gemma 3 4B/12B)."
+                        ),
+                    )
                 if use_sharded_vision_prefill:
                     token_ids: list[int] = []
                 elif messages and self.model_runner.is_real_model:
@@ -4221,20 +4870,176 @@ class LocalNodeRuntime:
                     )
                 else:
                     token_ids = await asyncio.to_thread(self.model_runner.tokenize, prompt)
+                prompt_token_count = len(token_ids)
                 origin_port: int = self.p2p_listen_port or 49152
+                spec_mode = resolve_speculative_mode()
+                spec_proposer = NgramDraftProposer(max_n=4, min_n=1)
+                spec_tracker = SpeculativeSessionTracker(max_k=4, current_k=4)
+                owned_spec_queue = False
+                if request_id not in self.pending_tensor_bundle_queues:
+                    self.pending_tensor_bundle_queues[request_id] = asyncio.Queue(maxsize=8)
+                    owned_spec_queue = True
 
-                for step_idx in range(max_tokens):
+                while pipe_tokens_emitted < max_tokens:
+                    step_idx = pipe_tokens_emitted
                     if stop_event is not None and stop_event.is_set():
                         break
                     self.active_request_steps[request_id] = step_idx
+
+                    # Try lossless greedy Speculative Decoding over distributed multi-peer links.
+                    can_speculate = (
+                        step_idx >= 1
+                        and next_peer_initial is not None
+                        and self.model_runner.is_real_model
+                        and temperature <= 0.05
+                        and not use_sharded_vision_prefill
+                        and spec_mode != "off"
+                        and (spec_mode == "on" or self.network_status != NetworkStatus.LAN_ONLY)
+                        and (max_tokens - pipe_tokens_emitted) >= 3
+                        and self.shard_layer_end < (self.total_layers - 1)
+                        and spec_tracker.should_speculate()
+                    )
+                    if can_speculate:
+                        max_draft = min(
+                            spec_tracker.current_k,
+                            (max_tokens - pipe_tokens_emitted - 1),
+                        )
+                        draft_tokens = spec_proposer.propose(token_ids, k=max_draft)
+                        if len(draft_tokens) >= 2:
+                            verify_input = [token_ids[-1], *draft_tokens]
+                            async with self.get_compute_lock():
+                                spec_bytes, spec_shape = await asyncio.to_thread(
+                                    self.model_runner.forward_pass,
+                                    verify_input,
+                                    request_id=request_id,
+                                    step_index=step_idx,
+                                )
+                            candidates = self.find_candidate_peers_for_next_layer(self.shard_layer_end)
+                            if candidates and len(spec_bytes) <= MAX_UNCOMPRESSED_TENSOR_BYTES:
+                                spec_queue = self.pending_tensor_bundle_queues[request_id]
+                                while not spec_queue.empty():
+                                    spec_queue.get_nowait()
+                                cand = candidates[0]
+                                adv_ip = _resolve_advertise_ip(
+                                    cand.ip_address, cand.port, public_ip=self.public_ip
+                                )
+                                step_timeout = self.resolve_step_timeout(
+                                    step_idx, len(candidates), cand.peer_id
+                                )
+                                spec_bundle = serialize_tensor_bundle(
+                                    request_id=request_id,
+                                    stage_kind="spec_verify_in",
+                                    tensors={
+                                        "hidden_states": np.frombuffer(spec_bytes, dtype=np.float32)
+                                        .reshape(spec_shape)
+                                        .copy()
+                                    },
+                                    origin_ip=adv_ip,
+                                    origin_port=origin_port,
+                                    current_layer=self.shard_layer_end,
+                                    total_layers=self.total_layers,
+                                    metadata={
+                                        "step_index": step_idx,
+                                        "max_tokens": max_tokens,
+                                        "total_layers": self.total_layers,
+                                        "draft_tokens": draft_tokens,
+                                    },
+                                    origin_peer_id=self.node_id,
+                                    use_bfloat16_wire=False,
+                                    force_compression=(
+                                        compress_activations
+                                        and self.network_status != NetworkStatus.LAN_ONLY
+                                    ),
+                                )
+                                await self.send_frame_to_peer(
+                                    peer=cand,
+                                    frame=spec_bundle,
+                                    timeout_seconds=15.0,
+                                    ack_timeout_seconds=step_timeout,
+                                )
+                                pipe_bytes_sent += len(spec_bundle)
+                                resp_frame = await asyncio.wait_for(
+                                    spec_queue.get(),
+                                    timeout=step_timeout,
+                                )
+                                accepted = resp_frame.metadata.get("accepted") or []
+                                rollback_cnt = int(resp_frame.metadata.get("rollback_count", 0) or 0)
+                                verified_kv_len = int(
+                                    resp_frame.metadata.get("verified_kv_len", 0) or 0
+                                )
+                                if rollback_cnt > 0:
+                                    async with self.get_compute_lock():
+                                        await asyncio.to_thread(
+                                            self.model_runner.rollback_request_cache,
+                                            request_id,
+                                            verified_kv_len,
+                                        )
+                                    # If middle peer exists before Tail, roll back intermediate layers too.
+                                    if cand.shard_layer_end < (self.total_layers - 1):
+                                        rb_bundle = serialize_tensor_bundle(
+                                            request_id=request_id,
+                                            stage_kind="spec_verify_rollback",
+                                            tensors={},
+                                            origin_ip=adv_ip,
+                                            origin_port=origin_port,
+                                            current_layer=self.shard_layer_end,
+                                            total_layers=self.total_layers,
+                                            metadata={
+                                                "target_kv_len": verified_kv_len,
+                                                "total_layers": self.total_layers,
+                                            },
+                                            origin_peer_id=self.node_id,
+                                            use_bfloat16_wire=False,
+                                            force_compression=False,
+                                        )
+                                        await self.send_frame_to_peer(
+                                            peer=cand,
+                                            frame=rb_bundle,
+                                            timeout_seconds=10.0,
+                                            ack_timeout_seconds=10.0,
+                                        )
+                                accepted_drafts = max(0, len(accepted) - 1)
+                                spec_tracker.record_step(len(draft_tokens), accepted_drafts)
+                                self.active_request_steps[request_id] = step_idx + len(accepted)
+                                hit_eos = False
+                                for tid, txt, t_eos in accepted:
+                                    emit_idx = pipe_tokens_emitted
+                                    pipe_tokens_emitted += 1
+                                    yield request_id, emit_idx, int(tid), str(txt), bool(t_eos)
+                                    token_ids.append(int(tid))
+                                    if bool(t_eos) or pipe_tokens_emitted >= max_tokens:
+                                        hit_eos = True
+                                        break
+                                if hit_eos:
+                                    break
+                                continue
+
+                    mrope_positions: np.ndarray | None = None
+                    non_causal_spans: list[tuple[int, int]] = []
                     async with self.get_compute_lock():
                         if step_idx == 0 and use_sharded_vision_prefill and messages is not None:
-                            hidden_bytes, tensor_shape = await asyncio.to_thread(
-                                self.model_runner.forward_multimodal_prefill,
+                            if on_progress is not None:
+                                on_progress(
+                                    {
+                                        "stage": "vision_encode",
+                                        "message": "Encoding visual attachment(s) & prefilling context...",
+                                        "step": 0,
+                                        "total_steps": 1,
+                                        "eta_seconds": None,
+                                    }
+                                )
+                            (
+                                hidden_bytes,
+                                tensor_shape,
+                                mrope_positions,
+                                non_causal_spans,
+                            ) = await asyncio.to_thread(
+                                self.model_runner.forward_multimodal_prefill_with_layout,
                                 messages,
                                 request_id=request_id,
                                 approved_media_dir=get_media_output_dir(),
                             )
+                            prompt_token_count = int(tensor_shape[0])
                         else:
                             step_input_ids: list[int] = (
                                 token_ids
@@ -4256,6 +5061,12 @@ class LocalNodeRuntime:
                         next_peer is not None
                         and self.shard_layer_end < (self.total_layers - 1)
                     ):
+                        if len(hidden_bytes) > MAX_UNCOMPRESSED_TENSOR_BYTES:
+                            raise ValueError(
+                                f"Prompt and attachment context ({tensor_shape[0]} tokens) exceeds "
+                                f"maximum P2P activation payload ({MAX_UNCOMPRESSED_TENSOR_BYTES // (1024 * 1024)} MB). "
+                                "Shorten the prompt or reduce attached images."
+                            )
                         candidates = self.find_candidate_peers_for_next_layer(
                             self.shard_layer_end
                         )
@@ -4263,7 +5074,12 @@ class LocalNodeRuntime:
                         last_step_err: Exception | None = None
                         failed_candidates: list[PeerNodeInfo] = []
                         use_bf16 = self._should_use_bf16_wire(hidden_bytes)
-                        use_int8 = self._should_use_int8_wire(hidden_bytes)
+                        use_int8 = self._should_use_int8_wire(hidden_bytes, step_index=step_idx)
+                        effective_force_compression = compress_activations and not (
+                            self.network_status == NetworkStatus.LAN_ONLY
+                            and not congestion_monitor.is_congested
+                            and os.getenv("SHARDAI_FORCE_LAN_COMPRESSION", "false").lower() != "true"
+                        )
 
                         for idx, candidate in enumerate(candidates):
                             if stop_event is not None and stop_event.is_set():
@@ -4276,29 +5092,75 @@ class LocalNodeRuntime:
                                 candidate.port,
                                 public_ip=self.public_ip,
                             )
-                            binary_frame: bytes = serialize_activation_tensor(
-                                tensor_data=hidden_bytes,
-                                shape=tensor_shape,
-                                request_id=request_id,
-                                origin_ip=advertise_ip,
-                                origin_port=origin_port,
-                                current_layer=self.shard_layer_end,
-                                total_layers=self.total_layers,
-                                step_index=step_idx,
-                                max_tokens=max_tokens,
-                                network_congested=congestion_monitor.is_congested,
-                                force_compression=compress_activations,
-                                temperature=temperature,
-                                use_bfloat16_wire=use_bf16,
-                                use_int8_wire=use_int8,
-                                origin_peer_id=self.node_id,
-                            )
+                            if step_idx == 0 and (
+                                mrope_positions is not None or bool(non_causal_spans)
+                            ):
+                                hop_tensors: dict[str, np.ndarray] = {
+                                    "hidden_states": np.frombuffer(
+                                        hidden_bytes, dtype=np.float32
+                                    )
+                                    .reshape(tensor_shape)
+                                    .copy()
+                                }
+                                if mrope_positions is not None:
+                                    hop_tensors["mrope_positions"] = np.asarray(
+                                        mrope_positions, dtype=np.int64
+                                    )
+                                binary_frame = serialize_tensor_bundle(
+                                    request_id=request_id,
+                                    stage_kind="vlm_prefill_hop",
+                                    tensors=hop_tensors,
+                                    origin_ip=advertise_ip,
+                                    origin_port=origin_port,
+                                    current_layer=self.shard_layer_end,
+                                    total_layers=self.total_layers,
+                                    metadata={
+                                        "step_index": step_idx,
+                                        "max_tokens": max_tokens,
+                                        "temperature": temperature,
+                                        "total_layers": self.total_layers,
+                                        "non_causal_spans": [
+                                            [int(a), int(b)] for a, b in non_causal_spans
+                                        ],
+                                    },
+                                    origin_peer_id=self.node_id,
+                                    use_bfloat16_wire=use_bf16,
+                                    force_compression=effective_force_compression,
+                                )
+                            else:
+                                binary_frame = serialize_activation_tensor(
+                                    tensor_data=hidden_bytes,
+                                    shape=tensor_shape,
+                                    request_id=request_id,
+                                    origin_ip=advertise_ip,
+                                    origin_port=origin_port,
+                                    current_layer=self.shard_layer_end,
+                                    total_layers=self.total_layers,
+                                    step_index=step_idx,
+                                    max_tokens=max_tokens,
+                                    network_congested=congestion_monitor.is_congested,
+                                    force_compression=effective_force_compression,
+                                    temperature=temperature,
+                                    use_bfloat16_wire=use_bf16,
+                                    use_int8_wire=use_int8,
+                                    origin_peer_id=self.node_id,
+                                )
                             self._drain_token_queue_for_step(
                                 token_queue,
                                 request_id=request_id,
                                 expected_step=step_idx,
                                 discard_all=(idx > 0),
                             )
+                            if step_idx == 0 and idx == 0 and on_progress is not None and tensor_shape[0] > 1:
+                                on_progress(
+                                    {
+                                        "stage": "p2p_prefill",
+                                        "message": f"Streaming prefill ({tensor_shape[0]} tokens) across swarm peers...",
+                                        "step": 0,
+                                        "total_steps": 1,
+                                        "eta_seconds": None,
+                                    }
+                                )
                             step_t0 = time.perf_counter()
                             try:
                                 await self.send_frame_to_peer(
@@ -4307,6 +5169,7 @@ class LocalNodeRuntime:
                                     timeout_seconds=15.0,
                                     ack_timeout_seconds=step_timeout,
                                 )
+                                pipe_bytes_sent += len(binary_frame)
                                 decoded_frame = await self._wait_for_step_token(
                                     token_queue,
                                     request_id=request_id,
@@ -4372,12 +5235,50 @@ class LocalNodeRuntime:
                         if not self.model_runner.is_real_model:
                             await asyncio.sleep(0.015)
 
+                    if pipe_ttft_ms is None:
+                        pipe_ttft_ms = round((time.perf_counter() - pipe_t0) * 1000.0, 2)
+                    pipe_tokens_emitted += 1
                     yield request_id, step_idx, token_id, token_text, is_eos
 
                     token_ids.append(token_id)
                     if is_eos:
                         break
             finally:
+                if "owned_spec_queue" in locals() and owned_spec_queue:
+                    self.pending_tensor_bundle_queues.pop(request_id, None)
+                if pipe_tokens_emitted > 0:
+                    total_ms = round((time.perf_counter() - pipe_t0) * 1000.0, 2)
+                    tps = round(pipe_tokens_emitted / max(0.001, total_ms / 1000.0), 2)
+                    proj = (
+                        getattr(self.model_runner, "_sharded_vision_projector", None)
+                        if (use_sharded_vision_prefill and self.model_runner is not None)
+                        else None
+                    )
+                    pipe_mode: Literal["solo_native", "layer_sharded", "simulated"] = (
+                        "layer_sharded"
+                        if next_peer_initial is not None
+                        else (
+                            "solo_native"
+                            if (self.model_runner is not None and self.model_runner.is_real_model)
+                            else "simulated"
+                        )
+                    )
+                    self._record_inference_telemetry(
+                        InferenceTelemetrySummary(
+                            request_id=request_id,
+                            kind="vision" if (has_images or use_sharded_vision_prefill) else "text",
+                            mode=pipe_mode,
+                            ttft_ms=pipe_ttft_ms,
+                            total_elapsed_ms=total_ms,
+                            vision_encode_ms=getattr(proj, "last_encode_ms", None) if proj is not None else None,
+                            vision_tokens=getattr(proj, "last_vision_tokens", None) if proj is not None else None,
+                            prompt_tokens=prompt_token_count,
+                            completion_tokens=pipe_tokens_emitted,
+                            tokens_per_sec=tps,
+                            p2p_bytes_sent=pipe_bytes_sent,
+                            peak_allocated_ram_mb=self.memory_manager.allocated_ram_mb,
+                        )
+                    )
                 self.pending_token_queues.pop(request_id, None)
                 self.active_request_steps.pop(request_id, None)
                 if self.model_runner is not None:
@@ -4457,6 +5358,41 @@ class LocalNodeRuntime:
         else:
             self.p2p_bind_host = None
             self.p2p_listen_port = None
+
+    async def start_lan_seed_server(
+        self,
+        *,
+        bind_host: str = "0.0.0.0",
+        room_id: str = "public",
+    ) -> int | None:
+        """Start dedicated LAN HTTP Range seed server for authenticated room peers."""
+        if not _is_lan_seed_enabled():
+            return None
+        await self.stop_lan_seed_server()
+        req_port = _safe_beacon_int(
+            os.getenv("SHARDAI_LAN_SEED_PORT", "0"),
+            default=0,
+            minimum=0,
+            maximum=65535,
+        )
+        srv = LanSeedHttpServer(
+            models_dir=self.model_downloader.models_dir,
+            peer_id_fn=lambda: self.node_id or f"peer-{self.p2p_listen_port or 49152}",
+            room_id_fn=lambda: room_id or self.room_id or "public",
+            room_hash_fn=lambda: _resolve_lan_seed_room_hash_for_room(room_id or self.room_id or "public"),
+        )
+        port = await srv.start(bind_host=bind_host, port=req_port)
+        self._lan_seed_server = srv
+        self.lan_seed_port = port
+        return port
+
+    async def stop_lan_seed_server(self) -> None:
+        """Close the dedicated LAN HTTP Range seed server cleanly."""
+        srv = self._lan_seed_server
+        self._lan_seed_server = None
+        self.lan_seed_port = None
+        if srv is not None:
+            await srv.stop()
 
     def recompute_local_coverage(self) -> float:
         """Compute current model layer coverage percentage from this node + known peers."""
@@ -4907,6 +5843,11 @@ class LocalNodeRuntime:
             compute_tier=(
                 self._resolve_cached_compute_tier()
                 if is_running
+                else None
+            ),
+            last_inference_telemetry=(
+                self.last_inference_telemetry
+                if (is_running and include_session_token)
                 else None
             ),
             message=message,
@@ -5461,6 +6402,74 @@ async def list_supported_models() -> list[str]:
     return list(SUPPORTED_MODELS.keys())
 
 
+def _resolve_effective_mmproj_filename(
+    model_id: str,
+    explicit_mmproj: str | None = None,
+) -> str | None:
+    """Resolve an explicit or catalog-declared vision `mmproj` filename for `model_id`."""
+    if explicit_mmproj is not None and explicit_mmproj.strip():
+        return explicit_mmproj.strip()
+    try:
+        entry = runtime.model_downloader.lookup_catalog_entry(model_id)
+    except Exception:
+        entry = None
+    if isinstance(entry, dict):
+        modality = str(entry.get("modality") or "").strip().lower()
+        task = str(entry.get("task") or "").strip().lower()
+        raw_mmproj = entry.get("mmproj_filename")
+        if (
+            modality == "vision"
+            and task not in ("image", "video")
+            and isinstance(raw_mmproj, str)
+            and raw_mmproj.strip()
+        ):
+            return raw_mmproj.strip()
+    return None
+
+
+def _invoke_calculate_max_layers(**kwargs: Any) -> Any:
+    """Invoke `calculate_max_layers`, gracefully dropping `mmproj_*` if monkeypatched."""
+    mmproj_path = kwargs.pop("mmproj_path", None)
+    mmproj_filename = kwargs.pop("mmproj_filename", None)
+    extra: dict[str, Any] = {}
+    if mmproj_path is not None:
+        extra["mmproj_path"] = mmproj_path
+    if mmproj_filename is not None:
+        extra["mmproj_filename"] = mmproj_filename
+    if extra:
+        try:
+            return calculate_max_layers(**kwargs, **extra)
+        except TypeError:
+            pass
+    return calculate_max_layers(**kwargs)
+
+
+def _measure_physical_media_bytes(model_path: Path) -> int:
+    """Measure real weight bytes on disk for a generative image/video model artifact."""
+    try:
+        if model_path.is_file():
+            return int(model_path.stat().st_size)
+        if model_path.is_dir():
+            total = 0
+            for ext in ("*.safetensors", "*.gguf", "*.bin"):
+                for p in model_path.rglob(ext):
+                    if p.is_file():
+                        total += int(p.stat().st_size)
+            return total
+    except OSError:
+        return 0
+    return 0
+
+
+def _estimate_solo_media_peak_stage_gb(model_id: str, model_path: Path) -> float:
+    """Estimate peak single-stage physical RAM (GB) for Solo image/video generation."""
+    if model_path.is_file():
+        return round((float(model_path.stat().st_size) / float(1024**3)) + 0.8, 2)
+    graph = build_media_execution_graph(model_id, model_path)
+    peak_seg_gb = max((seg.estimated_ram_gb for seg in graph.segments), default=4.0)
+    return round(peak_seg_gb + 0.6, 2)
+
+
 @app.get("/models/download-stream")
 async def stream_model_download(
     model_id: str,
@@ -5562,10 +6571,12 @@ async def stream_model_download(
 
     if resolved_start is None and resolved_end is None and ram_gb is not None:
         effective_dl_ram = max(2, int(ram_gb))
+        dl_mmproj_name = _resolve_effective_mmproj_filename(model_id, mmproj_filename)
         est_init = await asyncio.to_thread(
-            calculate_max_layers,
+            _invoke_calculate_max_layers,
             model_id=model_id,
             ram_gb=effective_dl_ram,
+            mmproj_filename=dl_mmproj_name,
         )
         if allow_ssd_offload and not preflight_peers:
             resolved_start = None
@@ -5587,11 +6598,12 @@ async def stream_model_download(
         ) -> tuple[int, int] | None:
             if allow_ssd_offload and not preflight_peers:
                 return None
-            cap_plan = calculate_max_layers(
+            cap_plan = _invoke_calculate_max_layers(
                 model_id=model_id,
                 ram_gb=effective_dl_ram,
                 explicit_total_layers=actual_total_layers,
                 explicit_model_size_gb=actual_size_gb,
+                mmproj_filename=dl_mmproj_name,
             )
             if preflight_peers:
                 alloc_start, alloc_end, _alloc_role = _allocate_swarm_layer_range(
@@ -5718,6 +6730,7 @@ async def _release_runtime_resources(target_state: NodeState) -> None:
             _cleanup_upnp_mapping_bounded,
             lan_mdns_service.stop_advertising,
             zeroconf_discovery.stop_advertising,
+            runtime.stop_lan_seed_server,
             runtime.stop_p2p_listener,
         ):
             try:
@@ -5748,6 +6761,9 @@ async def _release_runtime_resources(target_state: NodeState) -> None:
         runtime.model_path = None
         runtime.mmproj_path = None
         runtime.modality = None
+        runtime.last_cluster_plan = None
+        runtime.is_entry_only = False
+        runtime.model_downloader.configure_lan_seed_peers([], "")
         runtime.network_mode = None
         runtime.room_id = None
         runtime.room_key_hash = None
@@ -5762,6 +6778,7 @@ async def _release_runtime_resources(target_state: NodeState) -> None:
         runtime.backend = None
         runtime.p2p_listen_port = None
         runtime.n_layers = 0
+        runtime.last_inference_telemetry = None
         runtime.state = target_state
 
 
@@ -6004,12 +7021,17 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
             except Exception:
                 initial_fingerprint = None
 
+        effective_mmproj_name = _resolve_effective_mmproj_filename(
+            request.model_id,
+            request.mmproj_filename,
+        )
         pre_plan = await asyncio.to_thread(
-            calculate_max_layers,
+            _invoke_calculate_max_layers,
             model_id=request.model_id,
             ram_gb=effective_ram_gb,
             model_path=probe_path,
             requested_start=request.shard_layer_start,
+            mmproj_filename=effective_mmproj_name,
         )
         total_model_layers: int = pre_plan.total_layers
         max_layers_can_hold: int = pre_plan.n_layers
@@ -6227,6 +7249,26 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 )
 
         # 4. Download/resolve ONLY the Cloud-assigned shard layers [target_start..target_end]
+        #    In LAN/Hybrid discovery, pre-configure authenticated LAN seed URLs when peers
+        #    advertise a `seed_port` so GGUF/mmproj transfers use Gigabit LAN before HF Hub.
+        lan_seed_urls: list[str] = []
+        if not cloud_online and _is_lan_seed_enabled() and discovered_peers:
+            lan_seed_urls = _extract_lan_seed_urls(
+                lan_beacons,
+                room_id=request.room_id,
+                self_node_id=request.node_id,
+                model_id=request.model_id,
+                is_private=announced_room_key_hash is not None,
+                room_key_hash=announced_room_key_hash,
+            )
+        if lan_seed_urls:
+            runtime.model_downloader.configure_lan_seed_peers(
+                lan_seed_urls,
+                compute_lan_seed_token(_resolve_lan_seed_room_hash_for_room(request.room_id)),
+            )
+        else:
+            runtime.model_downloader.configure_lan_seed_peers([], "")
+
         downloaded_start = target_start
         downloaded_end = target_end
         local_model_path = await _download_model_with_http_errors(
@@ -6250,11 +7292,13 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
 
         # 5. Recompute final layer bounds from actual downloaded config.json / GGUF metadata
         layer_plan = await asyncio.to_thread(
-            calculate_max_layers,
+            _invoke_calculate_max_layers,
             model_id=request.model_id,
             ram_gb=effective_ram_gb,
             model_path=local_model_path,
             requested_start=target_start,
+            mmproj_path=downloaded_mmproj_path,
+            mmproj_filename=effective_mmproj_name,
         )
         final_total_layers = layer_plan.total_layers
         if local_model_path.is_dir():
@@ -6273,7 +7317,26 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
             and detect_generative_media_kind(request.model_id, str(local_model_path)) is not None
         )
         if is_generative_media_solo:
-            # Generative Diffusion/Video models run the full pipeline on Head (with GPU/MPS/CPU offload)
+            physical_media_bytes = await asyncio.to_thread(
+                _measure_physical_media_bytes, local_model_path
+            )
+            if physical_media_bytes >= (64 * 1024 * 1024) and not request.allow_ssd_offload:
+                peak_stage_gb = await asyncio.to_thread(
+                    _estimate_solo_media_peak_stage_gb,
+                    request.model_id,
+                    local_model_path,
+                )
+                if (float(effective_ram_gb) + 0.25) < peak_stage_gb:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=(
+                            f"Insufficient RAM to run '{request.model_id}' solo without OS swap "
+                            f"thrashing (peak stage requires ~{peak_stage_gb:.1f} GB RAM, allocated "
+                            f"{effective_ram_gb} GB). Increase the RAM slider, invite a peer node "
+                            "to share stages, or switch to a smaller quantized model (e.g. FLUX.2 Klein 4B Q4)."
+                        ),
+                    )
+            # Generative Diffusion/Video models run the full pipeline on Head (with sequential stage offload)
             max_layers_can_hold = final_total_layers
             target_end = final_total_layers - 1
         ram_capped_end = min(
@@ -6463,6 +7526,20 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 shard_layer_start=final_start,
                 shard_layer_end=final_end,
             )
+        lan_seed_port: int | None = None
+        if (
+            _is_lan_seed_enabled()
+            and not request.is_unlisted
+            and (network_status == NetworkStatus.LAN_ONLY or request.network_mode == NetworkMode.LAN)
+        ):
+            try:
+                lan_seed_port = await runtime.start_lan_seed_server(
+                    bind_host=runtime.p2p_bind_host or "0.0.0.0",
+                    room_id=request.room_id,
+                )
+            except Exception as seed_exc:
+                logger.debug("Could not start LAN seed HTTP server: %s", seed_exc)
+
         lan_beacon = LanRoomBeacon(
             node_id=request.node_id,
             room_id=request.room_id,
@@ -6477,6 +7554,7 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
             role=assigned_role.value,
             modality=node_modality,
             announced_to_cloud=(network_status == NetworkStatus.ONLINE),
+            seed_port=lan_seed_port,
             room_auth_token=room_auth_token,
             room_auth_tokens_by_ip=room_auth_tokens_by_ip,
         )
@@ -6541,6 +7619,15 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
         runtime.peers = discovered_peers
         runtime._active_start_request = request.model_copy(update={"room_key": None})
         runtime._active_max_layers_can_hold = max_layers_can_hold
+        runtime.is_entry_only = bool(
+            not request.exact_shard_range
+            and max_layers_can_hold <= 0
+            and discovered_peers
+            and _first_uncovered_layer(discovered_peers, final_total_layers) is None
+        )
+        runtime.last_cluster_plan = runtime.build_cluster_plan(
+            total_layers=final_total_layers
+        )
         runtime._last_heartbeat_at = last_announce_monotonic if cloud_online else 0.0
         runtime._last_ondemand_peer_refresh_at = 0.0
         runtime.state = NodeState.RUNNING
@@ -6672,6 +7759,146 @@ async def register_peer(
     return runtime.peers
 
 
+@app.get("/cluster/plan", response_model=ClusterExecutionPlan)
+async def get_cluster_plan(
+    total_layers: int | None = None,
+    per_layer_ram_gb: float = 0.25,
+    head_overhead_gb: float = 0.0,
+    _ipc_auth: None = Depends(verify_local_ipc_token),
+) -> ClusterExecutionPlan:
+    """Return the masterless deterministic execution plan for the active swarm."""
+    return runtime.build_cluster_plan(
+        total_layers=total_layers,
+        per_layer_ram_gb=per_layer_ram_gb,
+        head_overhead_gb=head_overhead_gb,
+    )
+
+
+def _is_lan_seed_enabled() -> bool:
+    """Return True unless `SHARDAI_LAN_SEED_ENABLED` disables LAN peer seeding."""
+    return os.getenv("SHARDAI_LAN_SEED_ENABLED", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _resolve_lan_seed_room_hash_for_room(room_id: str) -> str:
+    """Compute a deterministic room secret digest for `X-ShardAi-Room-Auth` verification."""
+    room_val = (room_id or "public").strip() or "public"
+    hashed = hash_room_key(room_val)
+    if hashed:
+        return hashed
+    return hashlib.sha256(room_val.encode("utf-8")).hexdigest()
+
+
+def _resolve_lan_seed_room_hash() -> str:
+    """Resolve deterministic LAN seed room secret hash for the active runtime room."""
+    return _resolve_lan_seed_room_hash_for_room(runtime.room_id or "public")
+
+
+@app.get("/p2p/seed/manifest", response_model=SeedManifestResponse)
+async def get_lan_seed_manifest(
+    x_shardai_room_auth: str | None = Header(default=None, alias="X-ShardAi-Room-Auth"),
+) -> SeedManifestResponse:
+    """List verified local GGUF/Safetensors files available to authenticated LAN room peers."""
+    if not _is_lan_seed_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="LAN model seeding is disabled on this node.",
+        )
+    room_hash = _resolve_lan_seed_room_hash()
+    if not verify_lan_seed_token(x_shardai_room_auth, room_hash):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing X-ShardAi-Room-Auth token.",
+        )
+    seeder = LanModelSeeder(runtime.model_downloader.models_dir)
+    return seeder.build_manifest(
+        peer_id=runtime.node_id or f"peer-{runtime.p2p_listen_port}",
+        room_id=runtime.room_id or "public",
+    )
+
+
+@app.get("/p2p/seed/file")
+async def get_lan_seed_file(
+    rel_path: str,
+    range_header: str | None = Header(default=None, alias="Range"),
+    x_shardai_room_auth: str | None = Header(default=None, alias="X-ShardAi-Room-Auth"),
+) -> StreamingResponse:
+    """Serve bounded HTTP Range slices of cached model weights to authenticated LAN peers."""
+    if not _is_lan_seed_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="LAN model seeding is disabled on this node.",
+        )
+    room_hash = _resolve_lan_seed_room_hash()
+    if not verify_lan_seed_token(x_shardai_room_auth, room_hash):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing X-ShardAi-Room-Auth token.",
+        )
+
+    seeder = LanModelSeeder(runtime.model_downloader.models_dir)
+    try:
+        file_path = seeder.resolve_safe_file(rel_path)
+    except PermissionError as perm_exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(perm_exc),
+        ) from perm_exc
+    except FileNotFoundError as not_found_exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(not_found_exc),
+        ) from not_found_exc
+
+    total_size = int(file_path.stat().st_size)
+    try:
+        byte_range = parse_http_range_header(range_header, total_size)
+    except ValueError as range_exc:
+        raise HTTPException(
+            status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+            detail=str(range_exc),
+            headers={"Content-Range": f"bytes */{total_size}"},
+        ) from range_exc
+
+    start_pos = 0 if byte_range is None else byte_range.start
+    remaining_len = total_size if byte_range is None else byte_range.length
+    chunk_bytes = 256 * 1024
+
+    def _stream_file_slice() -> Iterator[bytes]:
+        left = remaining_len
+        with file_path.open("rb") as fh:
+            fh.seek(start_pos)
+            while left > 0:
+                to_read = min(chunk_bytes, left)
+                buf = fh.read(to_read)
+                if not buf:
+                    break
+                left -= len(buf)
+                yield buf
+
+    resp_headers: dict[str, str] = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(remaining_len),
+    }
+    status_code = status.HTTP_200_OK
+    if byte_range is not None:
+        status_code = status.HTTP_206_PARTIAL_CONTENT
+        resp_headers["Content-Range"] = (
+            f"bytes {byte_range.start}-{byte_range.end}/{total_size}"
+        )
+
+    return StreamingResponse(
+        _stream_file_slice(),
+        status_code=status_code,
+        media_type="application/octet-stream",
+        headers=resp_headers,
+    )
+
+
 # ==============================================================================
 # OpenAI-Compatible Local AI Gateway Endpoints (/v1/models, /v1/chat/completions)
 # ==============================================================================
@@ -6798,6 +8025,24 @@ async def openai_chat_completions(
                         }
                     },
                 )
+            if not is_media_runner and requires_unsupported_sharded_vision_layout(served_model):
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "error": {
+                            "message": (
+                                f"Model '{served_model}' requires spatial M-RoPE / bidirectional vision "
+                                "attention, which is temporarily disabled in multi-node sharded mode to "
+                                "prevent corrupted outputs and hangs. Run this model in Solo mode on a "
+                                "node with sufficient RAM, or switch to a compact Vision model "
+                                "(e.g. Qwen3-VL 8B or Gemma 3 4B/12B)."
+                            ),
+                            "type": "invalid_request_error",
+                            "param": "messages",
+                            "code": "vision_mrope_sharding_not_supported",
+                        }
+                    },
+                )
         else:
             if runtime.model_runner is None or not runtime.model_runner.has_vision_support:
                 return JSONResponse(
@@ -6817,6 +8062,13 @@ async def openai_chat_completions(
                 )
             has_sharded_vision = bool(
                 getattr(runtime.model_runner, "supports_sharded_vision", False)
+            )
+            is_multinode_sharded = (
+                runtime.find_next_hop_peer(runtime.shard_layer_end) is not None
+                or not (
+                    runtime.shard_layer_start == 0
+                    and runtime.shard_layer_end >= (runtime.total_layers - 1)
+                )
             )
             if (
                 not is_media_runner
@@ -6839,6 +8091,29 @@ async def openai_chat_completions(
                             "type": "invalid_request_error",
                             "param": "messages",
                             "code": "vision_sharded_mode_not_supported",
+                        }
+                    },
+                )
+            if (
+                not is_media_runner
+                and has_sharded_vision
+                and is_multinode_sharded
+                and getattr(runtime.model_runner, "requires_unsupported_sharded_vision_layout", False)
+            ):
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "error": {
+                            "message": (
+                                f"Model '{served_model}' requires spatial M-RoPE / bidirectional vision "
+                                "attention, which is temporarily disabled in multi-node sharded mode to "
+                                "prevent corrupted outputs and hangs. Run this model in Solo mode on a "
+                                "node with sufficient RAM, or switch to a compact Vision model "
+                                "(e.g. Qwen3-VL 8B or Gemma 3 4B/12B)."
+                            ),
+                            "type": "invalid_request_error",
+                            "param": "messages",
+                            "code": "vision_mrope_sharding_not_supported",
                         }
                     },
                 )
@@ -6876,30 +8151,95 @@ async def openai_chat_completions(
             yield f"data: {role_chunk}\n\n"
 
             try:
+                loop = asyncio.get_running_loop()
+                progress_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+
+                def _push_progress(evt: dict[str, Any]) -> None:
+                    def _enqueue() -> None:
+                        if progress_queue.full():
+                            try:
+                                progress_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                pass
+                        try:
+                            progress_queue.put_nowait(evt)
+                        except asyncio.QueueFull:
+                            pass
+
+                    try:
+                        running = asyncio.get_running_loop()
+                    except RuntimeError:
+                        running = None
+                    if running is loop:
+                        _enqueue()
+                        return
+                    try:
+                        loop.call_soon_threadsafe(_enqueue)
+                    except RuntimeError:
+                        pass
+
+                stream_kwargs: dict[str, Any] = {
+                    "prompt": prompt_text,
+                    "max_tokens": max_tokens,
+                    "compress_activations": True,
+                    "messages": chat_messages,
+                    "temperature": temperature,
+                    "stop_event": stream_stop_event,
+                }
+                try:
+                    stream_sig = inspect.signature(runtime.stream_p2p_pipeline_tokens).parameters
+                    if "on_progress" in stream_sig or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in stream_sig.values()
+                    ):
+                        stream_kwargs["on_progress"] = _push_progress
+                except (TypeError, ValueError):
+                    pass
+
                 async with aclosing(
-                    runtime.stream_p2p_pipeline_tokens(
-                        prompt=prompt_text,
-                        max_tokens=max_tokens,
-                        compress_activations=True,
-                        messages=chat_messages,
-                        temperature=temperature,
-                        stop_event=stream_stop_event,
-                    )
+                    runtime.stream_p2p_pipeline_tokens(**stream_kwargs)
                 ) as token_stream:
                     keepalive_interval: float = max(
                         0.05, float(runtime.sse_keepalive_interval_seconds)
                     )
                     next_task: asyncio.Task[tuple[str, int, int, str, bool]] | None = None
+                    progress_task: asyncio.Task[dict[str, Any]] | None = None
                     try:
                         while True:
+                            while not progress_queue.empty():
+                                try:
+                                    queued_evt = progress_queue.get_nowait()
+                                    yield (
+                                        f": shardai_progress "
+                                        f"{json.dumps(queued_evt, separators=(',', ':'))}\n\n"
+                                    )
+                                except asyncio.QueueEmpty:
+                                    break
                             if next_task is None:
                                 next_task = asyncio.create_task(token_stream.__anext__())
+                            if progress_task is None:
+                                progress_task = asyncio.create_task(progress_queue.get())
                             done, _pending = await asyncio.wait(
-                                {next_task}, timeout=keepalive_interval
+                                {next_task, progress_task},
+                                timeout=keepalive_interval,
+                                return_when=asyncio.FIRST_COMPLETED,
                             )
                             if not done:
                                 yield ": keepalive\n\n"
                                 continue
+                            if progress_task in done:
+                                finished_prog = progress_task
+                                progress_task = None
+                                try:
+                                    prog_evt = finished_prog.result()
+                                    yield (
+                                        f": shardai_progress "
+                                        f"{json.dumps(prog_evt, separators=(',', ':'))}\n\n"
+                                    )
+                                except Exception:
+                                    pass
+                                if next_task not in done:
+                                    continue
                             finished_task = next_task
                             next_task = None
                             try:
@@ -6944,12 +8284,13 @@ async def openai_chat_completions(
                             if is_eos:
                                 break
                     finally:
-                        if next_task is not None and not next_task.done():
-                            next_task.cancel()
-                            try:
-                                await next_task
-                            except (BaseException, asyncio.CancelledError):
-                                pass
+                        for pending_task in (next_task, progress_task):
+                            if pending_task is not None and not pending_task.done():
+                                pending_task.cancel()
+                                try:
+                                    await pending_task
+                                except (BaseException, asyncio.CancelledError):
+                                    pass
                     tail_delta = "" if is_media_stream else normalizer.flush()
                     if tail_delta:
                         tail_chunk = json.dumps(

@@ -1633,9 +1633,20 @@ class ModelDownloader:
         self._extra_allowed_local_dirs: list[Path] = [
             Path(p).expanduser().resolve() for p in (allowed_local_dirs or [])
         ]
+        self._lan_seed_peers: list[str] = []
+        self._lan_seed_token: str = ""
         self._subscribers: list[asyncio.Queue[DownloadProgressEvent]] = []
         self._latest_event: dict[str, DownloadProgressEvent] = {}
         self._resolved_mmproj_paths: dict[str, Path | None] = {}
+
+    def configure_lan_seed_peers(
+        self,
+        peer_urls: Sequence[str],
+        room_auth_token: str,
+    ) -> None:
+        """Configure authenticated LAN peer base URLs for local seed pre-fetching."""
+        self._lan_seed_peers = [u.strip().rstrip("/") for u in peer_urls if u and u.strip()]
+        self._lan_seed_token = room_auth_token.strip()
 
     def get_resolved_mmproj_path(self, model_id: str) -> Path | None:
         """Return the cached/downloaded mmproj GGUF path resolved for `model_id`, if any."""
@@ -3259,6 +3270,23 @@ class ModelDownloader:
         if is_valid_gguf_file(target_path, min_bytes=MIN_ONLINE_GGUF_BYTES):
             return target_path
 
+        if (
+            self._lan_seed_peers
+            and self._lan_seed_token
+            and os.getenv("SHARDAI_LAN_SEED_ENABLED", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        ):
+            from p2p.lan_seeder import try_prefetch_from_lan_peers
+
+            seeded = await try_prefetch_from_lan_peers(
+                peer_urls=self._lan_seed_peers,
+                target_filename=effective_mmproj,
+                dest_path=target_path,
+                room_auth_token=self._lan_seed_token,
+            )
+            if seeded is not None and is_valid_gguf_file(seeded, min_bytes=MIN_ONLINE_GGUF_BYTES):
+                return seeded
+
         if target_path.is_file():
             logger.warning(
                 "Cached mmproj GGUF '%s' failed validation (size=%d); re-downloading.",
@@ -3615,6 +3643,35 @@ class ModelDownloader:
                 )
             )
             return DownloadedModelArtifacts(model_path=target_path, mmproj_path=mmproj_path)
+
+        if (
+            len(part_paths) == 1
+            and not is_valid_gguf_file(target_path, min_bytes=MIN_ONLINE_GGUF_BYTES)
+            and self._lan_seed_peers
+            and self._lan_seed_token
+            and os.getenv("SHARDAI_LAN_SEED_ENABLED", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        ):
+            from p2p.lan_seeder import try_prefetch_from_lan_peers
+
+            seeded = await try_prefetch_from_lan_peers(
+                peer_urls=self._lan_seed_peers,
+                target_filename=target_path.name,
+                dest_path=target_path,
+                room_auth_token=self._lan_seed_token,
+            )
+            if seeded is not None and is_valid_gguf_file(seeded, min_bytes=MIN_ONLINE_GGUF_BYTES):
+                mmproj_path = await self._ensure_mmproj_downloaded(
+                    model_id=model_id,
+                    repo_id=repo_id,
+                    mmproj_filename=resolved_mmproj,
+                    repo_files=repo_files,
+                    is_vision_catalog=is_vision_catalog,
+                    _emit=_emit,
+                )
+                self._resolved_mmproj_paths[model_id] = mmproj_path
+                self._resolved_mmproj_paths[repo_id] = mmproj_path
+                return DownloadedModelArtifacts(model_path=seeded, mmproj_path=mmproj_path)
 
         wants_hf_range = (
             shard_range_resolver is not None

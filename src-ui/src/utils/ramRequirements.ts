@@ -74,6 +74,10 @@ export function getPerNodeOverheadGb(modelSizeGb: number): number {
   return modelSizeGb <= 1.5 ? 0.35 : 0.6;
 }
 
+export interface RoomRamEstimateOptions {
+  mmprojSizeGb?: number;
+}
+
 /**
  * Calculate minimum and stable physical room RAM for a 1-node or N-node swarm.
  * Mirrors `calculate_room_ram_requirements` in `shard_engine/memory_manager.py`.
@@ -81,7 +85,8 @@ export function getPerNodeOverheadGb(modelSizeGb: number): number {
 export function calculateRoomRamEstimate(
   modelSizeGb: number,
   nodeCount: number = 1,
-  totalLayers?: number
+  totalLayers?: number,
+  options?: RoomRamEstimateOptions
 ): RoomRamEstimate {
   const safeSize = Number.isFinite(modelSizeGb) && modelSizeGb > 0 ? modelSizeGb : 5.0;
   const safeNodes = Math.max(1, Math.floor(nodeCount));
@@ -89,13 +94,20 @@ export function calculateRoomRamEstimate(
     typeof totalLayers === "number" && Number.isFinite(totalLayers) && totalLayers > 0
       ? Math.floor(totalLayers)
       : estimateTotalLayers(safeSize);
+  const mmprojOverheadGb =
+    typeof options?.mmprojSizeGb === "number" &&
+    Number.isFinite(options.mmprojSizeGb) &&
+    options.mmprojSizeGb > 0
+      ? options.mmprojSizeGb
+      : 0;
 
   const perNodeOverheadGb = getPerNodeOverheadGb(safeSize);
   const perLayerGb = safeSize / resolvedLayers;
   const shardRoundingSlackGb = (safeNodes - 1) * perLayerGb;
   const safetyMarginGb = Math.max(0.2, 0.1 * safeSize);
 
-  const rawMin = safeSize + safeNodes * perNodeOverheadGb + shardRoundingSlackGb;
+  const rawMin =
+    safeSize + safeNodes * perNodeOverheadGb + shardRoundingSlackGb + mmprojOverheadGb;
   const rawStable = rawMin + safetyMarginGb;
   const stableRoomRamGb = ceilToHalfGb(rawStable);
 
@@ -119,12 +131,19 @@ export function calculateRoomRamEstimate(
 export function assessNodeRamContribution(
   modelSizeGb: number,
   sharedRamGb: number,
-  totalLayers?: number
+  totalLayers?: number,
+  options?: RoomRamEstimateOptions
 ): NodeContributionAssessment {
-  const solo = calculateRoomRamEstimate(modelSizeGb, 1, totalLayers);
-  const twoNode = calculateRoomRamEstimate(modelSizeGb, 2, solo.totalLayers);
+  const solo = calculateRoomRamEstimate(modelSizeGb, 1, totalLayers, options);
+  const twoNode = calculateRoomRamEstimate(modelSizeGb, 2, solo.totalLayers, options);
+  const mmprojOverheadGb =
+    typeof options?.mmprojSizeGb === "number" &&
+    Number.isFinite(options.mmprojSizeGb) &&
+    options.mmprojSizeGb > 0
+      ? options.mmprojSizeGb
+      : 0;
   const perLayerGb = solo.modelSizeGb / solo.totalLayers;
-  const usableGb = Math.max(0, sharedRamGb - solo.perNodeOverheadGb);
+  const usableGb = Math.max(0, sharedRamGb - solo.perNodeOverheadGb - mmprojOverheadGb);
   const layersFit = Math.max(
     0,
     Math.min(solo.totalLayers, Math.floor(usableGb / perLayerGb))
@@ -146,7 +165,8 @@ export function assessNodeRamContribution(
   const targetRoom = calculateRoomRamEstimate(
     solo.modelSizeGb,
     targetPeers,
-    solo.totalLayers
+    solo.totalLayers,
+    options
   );
   const remainingRamForTargetRoomGb = Math.max(
     0,

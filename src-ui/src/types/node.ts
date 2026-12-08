@@ -65,6 +65,8 @@ export interface PeerNodeInfo {
   room_id: string;
   p2p_endpoint_id?: string | null;
   p2p_ticket?: string | null;
+  compute_tier?: "cuda" | "mps" | "cpu" | null;
+  rtt_ms?: number | null;
 }
 
 export interface RoomLobbyItem {
@@ -119,6 +121,31 @@ export interface StartNodeRequest {
   allow_ssd_offload?: boolean;
 }
 
+export interface InferenceTelemetrySummary {
+  request_id: string;
+  kind: "text" | "vision" | "image" | "video";
+  mode: "solo_native" | "solo_media" | "stage_sharded" | "layer_sharded" | "simulated";
+  ttft_ms?: number | null;
+  total_elapsed_ms: number;
+  vision_encode_ms?: number | null;
+  vision_tokens?: number | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  tokens_per_sec?: number | null;
+  media_steps?: number | null;
+  sec_per_step?: number | null;
+  p2p_bytes_sent: number;
+  peak_allocated_ram_mb: number;
+}
+
+export interface ChatStreamProgressEvent {
+  stage: string;
+  message: string;
+  step?: number | null;
+  total_steps?: number | null;
+  eta_seconds?: number | null;
+}
+
 export interface NodeStatusResponse {
   state: NodeState;
   node_id: string | null;
@@ -161,6 +188,7 @@ export interface NodeStatusResponse {
   ssd_offload_active?: boolean;
   source_type?: ModelSourceType | null;
   model_fingerprint?: string | null;
+  last_inference_telemetry?: InferenceTelemetrySummary | null;
   message: string;
 }
 

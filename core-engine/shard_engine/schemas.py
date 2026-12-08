@@ -230,6 +230,15 @@ class PeerNodeInfo(BaseModel):
         default=None,
         description="Self-contained Iroh EndpointTicket for QUIC hole punching and relay fallback",
     )
+    compute_tier: Literal["cuda", "mps", "cpu"] | None = Field(
+        default=None,
+        description="Advertised compute backend tier ('cuda', 'mps', or 'cpu').",
+    )
+    rtt_ms: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="Measured P2P RTT latency in milliseconds for topology ordering.",
+    )
 
 
 class StartNodeRequest(BaseModel):
@@ -469,6 +478,25 @@ class CheckRoomJoinResponse(BaseModel):
     message: str = "Room is available to join."
 
 
+class InferenceTelemetrySummary(BaseModel):
+    """Structured latency, throughput, and memory telemetry from the latest inference request."""
+
+    request_id: str
+    kind: Literal["text", "vision", "image", "video"]
+    mode: Literal["solo_native", "solo_media", "stage_sharded", "layer_sharded", "simulated"]
+    ttft_ms: float | None = None
+    total_elapsed_ms: float = 0.0
+    vision_encode_ms: float | None = None
+    vision_tokens: int | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    tokens_per_sec: float | None = None
+    media_steps: int | None = None
+    sec_per_step: float | None = None
+    p2p_bytes_sent: int = 0
+    peak_allocated_ram_mb: int = 0
+
+
 class NodeStatusResponse(BaseModel):
     """Current runtime status of the local ShardAi Node returned to Tauri UI."""
 
@@ -522,6 +550,7 @@ class NodeStatusResponse(BaseModel):
         "ws_relay",
         "tcp_direct",
     ] | None = None
+    last_inference_telemetry: InferenceTelemetrySummary | None = None
     message: str = ""
 
 

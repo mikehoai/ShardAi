@@ -70,6 +70,20 @@ from models.gguf_reader import (
 
 logger = logging.getLogger("shardai.models.gguf_shard_loader")
 
+
+def _probe_sdpa_enable_gqa() -> bool:
+    """Return True if `torch.nn.functional.scaled_dot_product_attention` supports `enable_gqa`."""
+    try:
+        q = torch.zeros((1, 2, 1, 4), dtype=torch.float32)
+        k = torch.zeros((1, 1, 1, 4), dtype=torch.float32)
+        F.scaled_dot_product_attention(q, k, k, enable_gqa=True)
+        return True
+    except TypeError:
+        return False
+
+
+_SDPA_SUPPORTS_ENABLE_GQA: bool = _probe_sdpa_enable_gqa()
+
 SUPPORTED_GGUF_ARCHITECTURES: frozenset[str] = frozenset(
     {
         "llama",
@@ -1326,6 +1340,7 @@ class GgufModelConfig:
     bos_token_id: int | None
     eos_token_id: int | list[int] | None
     pad_token_id: int | None
+    mrope_section: tuple[int, int, int] | None = None
 
 
 _KV_INITIAL_CAP: int = 256
@@ -1404,6 +1419,13 @@ class GgufSimpleKVCache:
         self._cache[layer_idx] = (k_buf, v_buf, new_len)
         return k_buf[:, :, :new_len, :], v_buf[:, :, :new_len, :]
 
+    def truncate(self, new_len: int) -> None:
+        """Roll back every layer's cached KV sequence length to `new_len` without reallocating."""
+        clamped = max(0, int(new_len))
+        for layer_idx, (k_buf, v_buf, cur_len) in list(self._cache.items()):
+            if clamped < cur_len:
+                self._cache[layer_idx] = (k_buf, v_buf, clamped)
+
     def clear(self) -> None:
         """Release all cached key/value tensors."""
         self._cache.clear()
@@ -1426,12 +1448,18 @@ class GgufRMSNorm(nn.Module):
 
 
 class GgufRotaryEmbedding(nn.Module):
-    """Pure-PyTorch Rotary Position Embedding (RoPE) supporting full and partial dimensions."""
+    """Pure-PyTorch Rotary Position Embedding (RoPE) supporting 1D and 3D M-RoPE."""
 
-    def __init__(self, rotary_dim: int, rope_theta: float = 10000.0) -> None:
+    def __init__(
+        self,
+        rotary_dim: int,
+        rope_theta: float = 10000.0,
+        mrope_section: tuple[int, int, int] | None = None,
+    ) -> None:
         super().__init__()
         self.rotary_dim: int = int(rotary_dim)
         self.rope_theta: float = float(rope_theta)
+        self.mrope_section: tuple[int, int, int] | None = mrope_section
         self.inv_freq: torch.Tensor = 1.0 / (
             self.rope_theta
             ** (
@@ -1443,13 +1471,62 @@ class GgufRotaryEmbedding(nn.Module):
     def forward(
         self, hidden_states: torch.Tensor, position_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute `(cos, sin)` tensors in `hidden_states.dtype` for `position_ids`."""
+        """Compute `(cos, sin)` tensors in `hidden_states.dtype` for 1D or 3D M-RoPE `position_ids`."""
         inv_freq = self.inv_freq.to(device=hidden_states.device, dtype=torch.float32)
-        freqs = position_ids.to(device=hidden_states.device, dtype=torch.float32)[..., None] * inv_freq
+        if position_ids.ndim == 3:
+            # Expected `(3, batch, seq_len)` or `(batch, 3, seq_len)`.
+            pos_3d = (
+                position_ids
+                if position_ids.shape[0] == 3
+                else position_ids.transpose(0, 1)
+            )
+            freqs_3d = pos_3d.to(device=hidden_states.device, dtype=torch.float32)[..., None] * inv_freq
+            half_dim = int(freqs_3d.shape[-1])
+            if (
+                self.mrope_section is not None
+                and len(self.mrope_section) == 3
+                and sum(self.mrope_section) == half_dim
+            ):
+                sec = self.mrope_section
+            else:
+                s0 = half_dim // 3
+                s1 = half_dim // 3
+                s2 = half_dim - s0 - s1
+                sec = (s0, s1, s2)
+            chunks = freqs_3d.split(sec, dim=-1)
+            freqs = torch.cat([chunk[axis_idx] for axis_idx, chunk in enumerate(chunks)], dim=-1)
+        else:
+            freqs = position_ids.to(device=hidden_states.device, dtype=torch.float32)[..., None] * inv_freq
         emb = torch.cat((freqs, freqs), dim=-1)
         cos = emb.cos().to(dtype=hidden_states.dtype)
         sin = emb.sin().to(dtype=hidden_states.dtype)
         return cos, sin
+
+
+def build_causal_mask_with_non_causal_spans(
+    seq_len: int,
+    kv_len: int,
+    non_causal_spans: Sequence[tuple[int, int]] | None,
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build `(1, 1, seq_len, kv_len)` additive mask: causal globally, bidirectional in spans."""
+    past_len = max(0, kv_len - seq_len)
+    q_pos = torch.arange(past_len, past_len + seq_len, device=device).unsqueeze(1)
+    k_pos = torch.arange(kv_len, device=device).unsqueeze(0)
+    allowed = q_pos >= k_pos
+    if non_causal_spans:
+        for span_start, span_end in non_causal_spans:
+            if span_end <= span_start:
+                continue
+            q_in = (q_pos >= span_start) & (q_pos < span_end)
+            k_in = (k_pos >= span_start) & (k_pos < span_end)
+            allowed = allowed | (q_in & k_in)
+    mask = torch.zeros((1, 1, seq_len, kv_len), dtype=dtype, device=device)
+    if (~allowed).any():
+        mask = mask.masked_fill((~allowed).unsqueeze(0).unsqueeze(0), torch.finfo(dtype).min)
+    return mask
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -1575,52 +1652,90 @@ class GgufAttention(nn.Module):
                 key_states, value_states, self.layer_idx
             )
 
-        if self.num_kv_groups > 1:
-            key_states = key_states.repeat_interleave(self.num_kv_groups, dim=1)
-            value_states = value_states.repeat_interleave(self.num_kv_groups, dim=1)
-
         kv_len = int(key_states.shape[-2])
+        past_len = kv_len - seq_len
         eff_mask = attention_mask
         if (
             self.sliding_window is not None
             and self.sliding_window > 0
             and kv_len > self.sliding_window
         ):
-            past_len = kv_len - seq_len
             q_pos = torch.arange(past_len, kv_len, device=query_states.device).unsqueeze(1)
             k_pos = torch.arange(kv_len, device=query_states.device).unsqueeze(0)
-            too_old = (q_pos - k_pos) >= self.sliding_window
-            if too_old.any():
+            masked_positions = (q_pos - k_pos) >= self.sliding_window
+            if eff_mask is None and seq_len > 1:
+                masked_positions = masked_positions | (k_pos > q_pos)
+            if masked_positions.any():
                 min_val = torch.finfo(query_states.dtype).min
                 win_mask = torch.zeros(
                     (1, 1, seq_len, kv_len),
                     dtype=query_states.dtype,
                     device=query_states.device,
-                ).masked_fill(too_old.unsqueeze(0).unsqueeze(0), min_val)
+                ).masked_fill(masked_positions.unsqueeze(0).unsqueeze(0), min_val)
                 eff_mask = win_mask if eff_mask is None else torch.minimum(eff_mask, win_mask)
 
+        use_native_causal = eff_mask is None and seq_len > 1 and past_len == 0
+        if eff_mask is None and seq_len > 1 and past_len > 0:
+            eff_mask = build_causal_mask_with_non_causal_spans(
+                seq_len=seq_len,
+                kv_len=kv_len,
+                non_causal_spans=None,
+                dtype=query_states.dtype,
+                device=query_states.device,
+            )
+
         if self.attn_logit_softcapping is not None and self.attn_logit_softcapping > 0:
+            if self.num_kv_groups > 1:
+                key_states = key_states.repeat_interleave(self.num_kv_groups, dim=1)
+                value_states = value_states.repeat_interleave(self.num_kv_groups, dim=1)
             cap = float(self.attn_logit_softcapping)
             attn_weights = (
                 torch.matmul(query_states, key_states.transpose(-2, -1)) * self.attn_scale
             )
             attn_weights = torch.tanh(attn_weights / cap) * cap
-            if eff_mask is not None:
+            if use_native_causal:
+                min_val = torch.finfo(query_states.dtype).min
+                causal_mask = torch.triu(
+                    torch.full(
+                        (1, 1, seq_len, kv_len),
+                        fill_value=min_val,
+                        dtype=query_states.dtype,
+                        device=query_states.device,
+                    ),
+                    diagonal=1 + past_len,
+                )
+                attn_weights = attn_weights + causal_mask
+            elif eff_mask is not None:
                 attn_weights = attn_weights + eff_mask
             attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(
                 query_states.dtype
             )
             attn_output = torch.matmul(attn_weights, value_states)
         else:
-            attn_output = F.scaled_dot_product_attention(
-                query_states,
-                key_states,
-                value_states,
-                attn_mask=eff_mask,
-                dropout_p=0.0,
-                is_causal=False,
-                scale=self.attn_scale,
-            )
+            if self.num_kv_groups > 1 and _SDPA_SUPPORTS_ENABLE_GQA:
+                attn_output = F.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attn_mask=None if use_native_causal else eff_mask,
+                    dropout_p=0.0,
+                    is_causal=use_native_causal,
+                    scale=self.attn_scale,
+                    enable_gqa=True,
+                )
+            else:
+                if self.num_kv_groups > 1:
+                    key_states = key_states.repeat_interleave(self.num_kv_groups, dim=1)
+                    value_states = value_states.repeat_interleave(self.num_kv_groups, dim=1)
+                attn_output = F.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attn_mask=None if use_native_causal else eff_mask,
+                    dropout_p=0.0,
+                    is_causal=use_native_causal,
+                    scale=self.attn_scale,
+                )
 
         if self.o_proj is None:
             raise RuntimeError(f"Attention o_proj missing on layer {self.layer_idx}")
@@ -1649,7 +1764,7 @@ class GgufMLP(nn.Module):
         return F.silu(x)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply gated activation and down projection."""
+        """Apply gated activation and down projection (using native fused GGML SwiGLU when active)."""
         if self.down_proj is None:
             raise RuntimeError("MLP down_proj is not initialized")
         if self.gate_up_proj is not None:
@@ -1658,6 +1773,44 @@ class GgufMLP(nn.Module):
             return self.down_proj(self._activate(gate) * up)
         if self.gate_proj is None or self.up_proj is None:
             raise RuntimeError("MLP gate_proj/up_proj are not initialized")
+
+        if (
+            not self.use_gelu_tanh
+            and os.getenv("SHARDAI_GGML_FUSED_SWIGLU", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        ):
+            engine = getattr(self.gate_proj, "_ggml_engine", None)
+            h_gate = getattr(self.gate_proj, "_ggml_handle", None)
+            h_up = getattr(self.up_proj, "_ggml_handle", None)
+            h_down = getattr(self.down_proj, "_ggml_handle", None)
+            if (
+                engine is not None
+                and getattr(self.up_proj, "_ggml_engine", None) is engine
+                and getattr(self.down_proj, "_ggml_engine", None) is engine
+                and h_gate is not None
+                and h_up is not None
+                and h_down is not None
+                and getattr(self.gate_proj, "bias", None) is None
+                and getattr(self.up_proj, "bias", None) is None
+                and getattr(self.down_proj, "bias", None) is None
+                and getattr(self.gate_proj, "unpermute_heads", None) is None
+                and getattr(self.up_proj, "unpermute_heads", None) is None
+                and getattr(self.down_proj, "unpermute_heads", None) is None
+                and getattr(self.gate_proj, "chunk_out_rows", None) is None
+                and getattr(self.up_proj, "chunk_out_rows", None) is None
+                and getattr(self.down_proj, "chunk_out_rows", None) is None
+            ):
+                orig_shape = x.shape
+                x_2d = (
+                    x.reshape(-1, orig_shape[-1])
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32)
+                    .contiguous()
+                )
+                out_np = engine.fused_swiglu_mlp(x_2d.numpy(), h_gate, h_up, h_down)
+                out_t = torch.from_numpy(out_np).reshape(*orig_shape[:-1], h_down.out_features)
+                return out_t.to(device=x.device, dtype=x.dtype)
+
         return self.down_proj(self._activate(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -1908,6 +2061,13 @@ def _build_model_config_from_gguf(index: GgufFileIndex) -> GgufModelConfig:
     else:
         rotary_dim = head_dim
 
+    mrope_section: tuple[int, int, int] | None = None
+    mrope_raw = _meta("rope.dimension_sections")
+    if isinstance(mrope_raw, (list, tuple, np.ndarray)) and len(mrope_raw) >= 3:
+        parsed_sec = [int(v) for v in mrope_raw[:3]]
+        if all(v > 0 for v in parsed_sec) and sum(parsed_sec) == (rotary_dim // 2):
+            mrope_section = (parsed_sec[0], parsed_sec[1], parsed_sec[2])
+
     sliding_window_raw = _meta("attention.sliding_window")
     sliding_window = (
         int(sliding_window_raw)
@@ -1987,6 +2147,7 @@ def _build_model_config_from_gguf(index: GgufFileIndex) -> GgufModelConfig:
         bos_token_id=bos_token_id,
         eos_token_id=eos_token_id,
         pad_token_id=pad_token_id,
+        mrope_section=mrope_section,
     )
 
 
@@ -2616,7 +2777,11 @@ def load_gguf_pytorch_shard(
     is_tail = clamped_end >= (total_layers - 1)
 
     container = nn.Module()
-    rotary_emb = GgufRotaryEmbedding(rotary_dim=cfg.rotary_dim, rope_theta=cfg.rope_theta)
+    rotary_emb = GgufRotaryEmbedding(
+        rotary_dim=cfg.rotary_dim,
+        rope_theta=cfg.rope_theta,
+        mrope_section=cfg.mrope_section,
+    )
     container.rotary_emb = rotary_emb
 
     embed_tokens: GgufQuantizedEmbedding | None = None

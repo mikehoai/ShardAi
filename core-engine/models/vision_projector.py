@@ -17,9 +17,13 @@ from __future__ import annotations
 import base64
 from collections.abc import Callable, Sequence
 import ctypes
+from dataclasses import dataclass
+import io
 import logging
+import os
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -31,7 +35,257 @@ logger = logging.getLogger("shardai.models.vision_projector")
 
 MAX_DECODED_IMAGE_BYTES: int = 32 * 1024 * 1024  # 32 MiB per decoded image/frame
 MAX_ENCODED_IMAGE_B64_CHARS: int = ((MAX_DECODED_IMAGE_BYTES + 2) // 3) * 4 + 4096
-MAX_VISION_ATTACHMENTS_PER_TURN: int = 16
+MAX_VISION_ATTACHMENTS_PER_TURN: int = 8
+MAX_INPUT_IMAGE_PIXELS: int = 33_554_432  # 32 MP pixel ceiling against decompression bombs
+DEFAULT_VISION_MAX_IMAGE_SIDE: int = 1024
+DEFAULT_VISION_MULTI_IMAGE_MAX_SIDE: int = 768
+
+_MROPE_OR_NON_CAUSAL_VISION_TOKENS: tuple[str, ...] = (
+    "qwen2vl",
+    "qwen2_5_vl",
+    "qwen2.5-vl",
+    "qwen3vl",
+    "qwen3-vl",
+    "qwen3_vl",
+    "qwen3.5",
+    "qwen3_5",
+    "qwen3.8",
+    "qwen-3.8",
+    "glm4v",
+    "glm-4v",
+    "glm-4.6v",
+    "minimax-h3",
+    "minimax_h3",
+    "gemma3",
+    "gemma-3",
+)
+
+
+def _resolve_max_vision_attachments() -> int:
+    """Resolve per-turn image/video frame cap from `SHARDAI_MAX_VISION_ATTACHMENTS`."""
+    raw = os.getenv("SHARDAI_MAX_VISION_ATTACHMENTS", "").strip()
+    if raw:
+        try:
+            return max(1, min(32, int(raw)))
+        except ValueError:
+            pass
+    return MAX_VISION_ATTACHMENTS_PER_TURN
+
+
+def _resolve_vision_max_side(num_images: int) -> int:
+    """Resolve max pixel side (`1024` single image, `768` multi-image/video frames)."""
+    env_key = (
+        "SHARDAI_VISION_MULTI_IMAGE_MAX_SIDE"
+        if num_images > 1
+        else "SHARDAI_VISION_MAX_IMAGE_SIDE"
+    )
+    default_val = (
+        DEFAULT_VISION_MULTI_IMAGE_MAX_SIDE
+        if num_images > 1
+        else DEFAULT_VISION_MAX_IMAGE_SIDE
+    )
+    raw = os.getenv(env_key, "").strip()
+    if raw:
+        try:
+            return max(256, min(4096, int(raw)))
+        except ValueError:
+            pass
+    return default_val
+
+
+def requires_unsupported_sharded_vision_layout(
+    model_id: str,
+    *,
+    arch: str | None = None,
+    projector: Any | None = None,
+) -> bool:
+    """Return True if sharded VLM vision requires M-RoPE/non-causal without layout forwarding."""
+    if os.getenv("SHARDAI_DISABLE_SHARDED_MROPE_VISION", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        combined = f"{model_id} {arch or ''}".lower()
+        return bool(getattr(projector, "requires_mrope_or_non_causal", False)) or any(
+            tok in combined for tok in _MROPE_OR_NON_CAUSAL_VISION_TOKENS
+        )
+    if bool(getattr(projector, "supports_mrope_layout_forwarding", False)):
+        return False
+    if os.getenv("SHARDAI_ALLOW_EXPERIMENTAL_SHARDED_MROPE_VISION", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return False
+    if bool(getattr(projector, "requires_mrope_or_non_causal", False)):
+        return True
+    combined = f"{model_id} {arch or ''}".lower()
+    return any(tok in combined for tok in _MROPE_OR_NON_CAUSAL_VISION_TOKENS)
+
+
+def _probe_use_non_causal(use_non_causal_fn: Any, mtmd_ctx: Any, chunk: Any = None) -> bool:
+    """Safely invoke `mtmd_decode_use_non_causal(ctx, chunk)` with 1-arg mock fallback."""
+    if not callable(use_non_causal_fn):
+        return False
+    try:
+        return bool(use_non_causal_fn(mtmd_ctx, chunk))
+    except TypeError:
+        try:
+            return bool(use_non_causal_fn(mtmd_ctx))
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
+@dataclass(frozen=True)
+class ProjectedMultimodalPrefill:
+    """Projected multimodal embeddings paired with 3D M-RoPE positions & bidirectional spans."""
+
+    embeddings: torch.Tensor
+    mrope_positions: np.ndarray | None
+    non_causal_spans: list[tuple[int, int]]
+    vision_tokens: int
+    encode_ms: float
+
+
+def downscale_image_bytes_if_needed(
+    raw_bytes: bytes,
+    *,
+    max_side: int = DEFAULT_VISION_MAX_IMAGE_SIDE,
+) -> bytes:
+    """Downscale oversized images in memory to cap vision prefill tokens while validating bounds."""
+    from PIL import Image, UnidentifiedImageError  # type: ignore[import-not-found]
+
+    decompression_bomb_err = getattr(Image, "DecompressionBombError", ValueError)
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as opened:
+            w, h = opened.size
+            if w <= 0 or h <= 0 or (w * h) > MAX_INPUT_IMAGE_PIXELS:
+                raise ValueError(
+                    f"Image dimensions ({w}x{h} = {w * h} pixels) exceed "
+                    f"{MAX_INPUT_IMAGE_PIXELS} pixel limit."
+                )
+            if max(w, h) <= max_side:
+                return raw_bytes
+            scale = float(max_side) / float(max(w, h))
+            new_w = max(1, round(w * scale))
+            new_h = max(1, round(h * scale))
+            resampling = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+            has_alpha = opened.mode in ("RGBA", "LA") or (
+                opened.mode == "P" and "transparency" in opened.info
+            )
+            resized = opened.convert("RGBA" if has_alpha else "RGB").resize(
+                (new_w, new_h), resample=resampling
+            )
+            out_buf = io.BytesIO()
+            if has_alpha:
+                resized.save(out_buf, format="PNG", optimize=True)
+            else:
+                resized.save(out_buf, format="JPEG", quality=88)
+            return out_buf.getvalue()
+    except UnidentifiedImageError:
+        return raw_bytes
+    except decompression_bomb_err as exc:
+        raise ValueError(
+            f"Input image exceeds maximum allowed pixel bounds ({MAX_INPUT_IMAGE_PIXELS} pixels): {exc}"
+        ) from exc
+
+
+def prune_and_downscale_vision_messages(
+    messages: list[dict[str, Any]],
+    *,
+    approved_media_dir: Path | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep image payloads only on the newest visual turn and bound image dimensions."""
+    cleaned_messages = sanitize_chat_messages_for_model(messages) or messages
+    last_visual_idx = -1
+    for idx, msg in enumerate(cleaned_messages):
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        if any(
+            isinstance(block, dict)
+            and str(block.get("type") or "").strip().lower() == "image_url"
+            for block in content
+        ):
+            last_visual_idx = idx
+
+    if last_visual_idx < 0:
+        return [dict(m) if isinstance(m, dict) else m for m in cleaned_messages], 0
+
+    active_content = cleaned_messages[last_visual_idx].get("content")
+    active_image_count = (
+        sum(
+            1
+            for block in active_content
+            if isinstance(block, dict)
+            and str(block.get("type") or "").strip().lower() == "image_url"
+        )
+        if isinstance(active_content, list)
+        else 0
+    )
+    max_attachments = _resolve_max_vision_attachments()
+    if active_image_count > max_attachments:
+        raise ValueError(
+            f"Too many image/video frame attachments in one turn ({active_image_count} > "
+            f"{max_attachments})."
+        )
+    max_side = _resolve_vision_max_side(active_image_count)
+
+    pruned: list[dict[str, Any]] = []
+    for idx, msg in enumerate(cleaned_messages):
+        if not isinstance(msg, dict):
+            pruned.append(msg)
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            pruned.append(dict(msg))
+            continue
+
+        new_blocks: list[dict[str, Any]] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "").strip().lower()
+            if btype != "image_url":
+                new_blocks.append(dict(block))
+                continue
+            if idx != last_visual_idx:
+                new_blocks.append({"type": "text", "text": "[Previous image attachment omitted]"})
+                continue
+
+            img_field = block.get("image_url")
+            raw_url = (
+                str(img_field.get("url") or "").strip()
+                if isinstance(img_field, dict)
+                else str(img_field or "").strip()
+            )
+            updated_url = raw_url
+            if raw_url.lower().startswith("data:"):
+                raw_bytes = decode_safe_image_data_url(
+                    raw_url,
+                    approved_media_dir=approved_media_dir,
+                )
+                resized_bytes = downscale_image_bytes_if_needed(raw_bytes, max_side=max_side)
+                if resized_bytes != raw_bytes:
+                    mime = (
+                        "image/png"
+                        if resized_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+                        else "image/jpeg"
+                    )
+                    updated_url = (
+                        f"data:{mime};base64,{base64.b64encode(resized_bytes).decode('ascii')}"
+                    )
+            if isinstance(img_field, dict):
+                new_img_field = dict(img_field)
+                new_img_field["url"] = updated_url
+                new_blocks.append({**block, "image_url": new_img_field})
+            else:
+                new_blocks.append({**block, "image_url": {"url": updated_url}})
+        pruned.append({**msg, "content": new_blocks})
+
+    return pruned, active_image_count
 
 
 def decode_safe_image_data_url(
@@ -134,10 +388,11 @@ def extract_image_urls_and_template_messages(
             continue
         rendered_messages.append({"role": role, "content": str(content or "")})
 
-    if len(image_urls) > MAX_VISION_ATTACHMENTS_PER_TURN:
+    max_attachments = _resolve_max_vision_attachments()
+    if len(image_urls) > max_attachments:
         raise ValueError(
             f"Too many image/video frame attachments in one turn ({len(image_urls)} > "
-            f"{MAX_VISION_ATTACHMENTS_PER_TURN})."
+            f"{max_attachments})."
         )
     return rendered_messages, image_urls
 
@@ -251,6 +506,9 @@ class MtmdShardedVisionProjector:
         self._lock: threading.Lock = threading.Lock()
         self._vocab_llama: Any | None = None
         self._mtmd_ctx: Any | None = None
+        self.requires_mrope_or_non_causal: bool = False
+        self.last_encode_ms: float = 0.0
+        self.last_vision_tokens: int = 0
 
         vocab_llama = Llama(
             model_path=str(resolved_model),
@@ -281,6 +539,16 @@ class MtmdShardedVisionProjector:
                 )
             self._vocab_llama = vocab_llama
             self._mtmd_ctx = mtmd_ctx
+            use_mrope_fn = getattr(mtmd_cpp, "mtmd_decode_use_mrope", None)
+            use_non_causal_fn = getattr(mtmd_cpp, "mtmd_decode_use_non_causal", None)
+            self.uses_mrope: bool = bool(callable(use_mrope_fn) and use_mrope_fn(mtmd_ctx))
+            self.uses_non_causal_vision: bool = _probe_use_non_causal(
+                use_non_causal_fn, mtmd_ctx, None
+            )
+            self.requires_mrope_or_non_causal = bool(
+                self.uses_mrope or self.uses_non_causal_vision
+            )
+            self.supports_mrope_layout_forwarding: bool = True
         except BaseException:
             if mtmd_ctx:
                 try:
@@ -353,6 +621,21 @@ class MtmdShardedVisionProjector:
         approved_media_dir: Path | None = None,
     ) -> torch.Tensor:
         """Encode multimodal `messages` into a `(seq_len, hidden_dim)` float32 tensor on CPU."""
+        return self.project_messages_with_layout(
+            messages,
+            embed_token_ids_fn,
+            approved_media_dir=approved_media_dir,
+        ).embeddings
+
+    def project_messages_with_layout(
+        self,
+        messages: list[dict[str, Any]],
+        embed_token_ids_fn: Callable[[Sequence[int]], torch.Tensor],
+        *,
+        approved_media_dir: Path | None = None,
+    ) -> ProjectedMultimodalPrefill:
+        """Encode multimodal `messages` and return embeddings + 3D M-RoPE / non-causal layout."""
+        t0 = time.perf_counter()
         with self._lock:
             if self._mtmd_ctx is None or self._vocab_llama is None:
                 raise RuntimeError("Sharded vision projector has been released.")
@@ -364,14 +647,22 @@ class MtmdShardedVisionProjector:
             if not image_urls:
                 raise ValueError("No image_url blocks found in multimodal messages.")
 
+            max_side = _resolve_vision_max_side(len(image_urls))
             rendered_prompt = self._render_prompt_with_markers(templated_messages)
             mtmd_cpp = self._mtmd_cpp
+            use_non_causal_fn = getattr(mtmd_cpp, "mtmd_decode_use_non_causal", None)
+            mrope_active = bool(getattr(self, "uses_mrope", False))
             bitmaps: list[Any] = []
+            vision_tokens_total = 0
             try:
                 for raw_url in image_urls:
-                    img_bytes = decode_safe_image_data_url(
+                    raw_img_bytes = decode_safe_image_data_url(
                         raw_url,
                         approved_media_dir=approved_media_dir,
+                    )
+                    img_bytes = downscale_image_bytes_if_needed(
+                        raw_img_bytes,
+                        max_side=max_side,
                     )
                     c_buf = (ctypes.c_uint8 * len(img_bytes)).from_buffer(bytearray(img_bytes))
                     bmp = mtmd_cpp.mtmd_helper_bitmap_init_from_buf(
@@ -413,6 +704,10 @@ class MtmdShardedVisionProjector:
 
                     n_chunks = int(mtmd_cpp.mtmd_input_chunks_size(chunks))
                     embd_segments: list[torch.Tensor] = []
+                    pos_segments: list[np.ndarray] = []
+                    non_causal_spans: list[tuple[int, int]] = []
+                    token_cursor = 0
+                    rope_cursor = 0
                     output_dim_verified = False
 
                     for idx in range(n_chunks):
@@ -430,13 +725,24 @@ class MtmdShardedVisionProjector:
                                 text_embd = embed_token_ids_fn(token_ids)
                                 if text_embd.ndim == 3:
                                     text_embd = text_embd.squeeze(0)
+                                n_txt = int(text_embd.shape[0])
                                 embd_segments.append(
                                     text_embd.detach().to(device="cpu", dtype=torch.float32)
                                 )
+                                if mrope_active and n_txt > 0:
+                                    lin = np.arange(rope_cursor, rope_cursor + n_txt, dtype=np.int64)
+                                    pos_segments.append(np.stack([lin, lin, lin], axis=0))
+                                    rope_cursor += n_txt
+                                token_cursor += n_txt
                         elif chunk_type == mtmd_cpp.MTMD_INPUT_CHUNK_TYPE_IMAGE:
                             n_img_tokens = int(mtmd_cpp.mtmd_input_chunk_get_n_tokens(chunk))
                             if n_img_tokens <= 0:
                                 continue
+                            vision_tokens_total += n_img_tokens
+                            if _probe_use_non_causal(use_non_causal_fn, self._mtmd_ctx, chunk):
+                                non_causal_spans.append(
+                                    (token_cursor, token_cursor + n_img_tokens)
+                                )
                             enc_rc = mtmd_cpp.mtmd_encode_chunk(self._mtmd_ctx, chunk)
                             if enc_rc != 0:
                                 raise RuntimeError(
@@ -460,9 +766,65 @@ class MtmdShardedVisionProjector:
                             img_tensor = torch.from_numpy(np_view.copy()).to(dtype=torch.float32)
                             embd_segments.append(img_tensor)
 
+                            if mrope_active:
+                                nx = 0
+                                ny = 0
+                                n_pos_step = 0
+                                img_tok_fn = getattr(
+                                    mtmd_cpp, "mtmd_input_chunk_get_tokens_image", None
+                                )
+                                if callable(img_tok_fn):
+                                    img_toks = img_tok_fn(chunk)
+                                    if img_toks:
+                                        nx_fn = getattr(mtmd_cpp, "mtmd_image_tokens_get_nx", None)
+                                        ny_fn = getattr(mtmd_cpp, "mtmd_image_tokens_get_ny", None)
+                                        if callable(nx_fn):
+                                            nx = int(nx_fn(img_toks) or 0)
+                                        if callable(ny_fn):
+                                            ny = int(ny_fn(img_toks) or 0)
+                                n_pos_fn = getattr(mtmd_cpp, "mtmd_input_chunk_get_n_pos", None)
+                                if callable(n_pos_fn):
+                                    n_pos_step = int(n_pos_fn(chunk) or 0)
+
+                                if nx > 0 and ny > 0 and (nx * ny) == n_img_tokens:
+                                    t_coords = np.full(n_img_tokens, rope_cursor, dtype=np.int64)
+                                    rows = np.repeat(
+                                        np.arange(rope_cursor, rope_cursor + ny, dtype=np.int64),
+                                        nx,
+                                    )
+                                    cols = np.tile(
+                                        np.arange(rope_cursor, rope_cursor + nx, dtype=np.int64),
+                                        ny,
+                                    )
+                                    pos_segments.append(np.stack([t_coords, rows, cols], axis=0))
+                                    rope_cursor += max(n_pos_step, max(nx, ny), 1)
+                                else:
+                                    t_coords = np.full(n_img_tokens, rope_cursor, dtype=np.int64)
+                                    lin = np.arange(
+                                        rope_cursor, rope_cursor + n_img_tokens, dtype=np.int64
+                                    )
+                                    pos_segments.append(np.stack([t_coords, lin, lin], axis=0))
+                                    rope_cursor += max(n_pos_step, n_img_tokens, 1)
+
+                            token_cursor += n_img_tokens
+
                     if not embd_segments:
                         raise RuntimeError("Multimodal projection produced zero embedding tokens.")
-                    return torch.cat(embd_segments, dim=0).contiguous()
+                    full_emb = torch.cat(embd_segments, dim=0).contiguous()
+                    mrope_pos = (
+                        np.concatenate(pos_segments, axis=1)
+                        if (mrope_active and pos_segments)
+                        else None
+                    )
+                    self.last_vision_tokens = vision_tokens_total
+                    self.last_encode_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    return ProjectedMultimodalPrefill(
+                        embeddings=full_emb,
+                        mrope_positions=mrope_pos,
+                        non_causal_spans=non_causal_spans,
+                        vision_tokens=vision_tokens_total,
+                        encode_ms=self.last_encode_ms,
+                    )
                 finally:
                     mtmd_cpp.mtmd_input_chunks_free(chunks)
             finally:

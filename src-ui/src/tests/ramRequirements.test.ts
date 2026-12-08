@@ -98,4 +98,15 @@ describe("ramRequirements formula", () => {
     expect(formatGb(7.0)).toBe("7 GB");
     expect(formatGb(7.5)).toBe("7.5 GB");
   });
+
+  it("accounts for vision mmproj overhead when mmprojSizeGb option is provided", () => {
+    const textOnly = calculateRoomRamEstimate(4.7, 1, 32);
+    const withVision = calculateRoomRamEstimate(4.7, 1, 32, { mmprojSizeGb: 1.15 });
+    expect(withVision.minRoomRamGb).toBeCloseTo(textOnly.minRoomRamGb + 1.15, 2);
+    expect(withVision.stableRoomRamGb).toBeGreaterThan(textOnly.stableRoomRamGb);
+
+    const contribText = assessNodeRamContribution(4.7, 6, 32);
+    const contribVision = assessNodeRamContribution(4.7, 6, 32, { mmprojSizeGb: 1.15 });
+    expect(contribVision.layersFit).toBeLessThan(contribText.layersFit);
+  });
 });

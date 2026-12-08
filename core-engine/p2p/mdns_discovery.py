@@ -255,6 +255,7 @@ class LanRoomBeacon:
     role: str = "primary"
     modality: str | None = None
     announced_to_cloud: bool = False
+    seed_port: int | None = None
     room_auth_token: str | None = None
     room_auth_tokens_by_ip: Mapping[str, str] | None = None
 
@@ -286,6 +287,8 @@ class _MdnsResponderProtocol(asyncio.DatagramProtocol):
             "role": self.beacon.role,
             "announced_to_cloud": self.beacon.announced_to_cloud,
         }
+        if self.beacon.seed_port is not None:
+            payload["seed_port"] = int(self.beacon.seed_port)
         normalized_modality = normalize_beacon_modality(self.beacon.modality)
         if normalized_modality is not None:
             payload["modality"] = normalized_modality
@@ -466,6 +469,8 @@ class LanMdnsService:
                 "announced_to_cloud": self._active_beacon.announced_to_cloud,
                 "ip_address": "127.0.0.1",
             }
+            if self._active_beacon.seed_port is not None:
+                local_beacon_entry["seed_port"] = int(self._active_beacon.seed_port)
             self_auth_token = select_lan_beacon_auth_token_for_ip(
                 self._active_beacon, "127.0.0.1"
             )

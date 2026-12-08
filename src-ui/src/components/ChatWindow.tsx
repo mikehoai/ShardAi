@@ -152,7 +152,6 @@ function readFileAsDataUrl(file: File): Promise<string> {
 
 async function optimizeImageDataUrl(file: File, rawDataUrl: string): Promise<string> {
   if (
-    file.size <= 1_500_000 ||
     typeof window === "undefined" ||
     typeof document === "undefined" ||
     typeof Image === "undefined" ||
@@ -167,7 +166,12 @@ async function optimizeImageDataUrl(file: File, rawDataUrl: string): Promise<str
       try {
         const srcW = img.naturalWidth || img.width || 1024;
         const srcH = img.naturalHeight || img.height || 1024;
-        const scale = Math.min(1, 1536 / Math.max(srcW, srcH));
+        const maxSide = Math.max(srcW, srcH);
+        if (maxSide <= 1024 && file.size <= 1_500_000) {
+          resolve(rawDataUrl);
+          return;
+        }
+        const scale = Math.min(1, 1024 / maxSide);
         const canvas = document.createElement("canvas");
         canvas.width = Math.max(1, Math.round(srcW * scale));
         canvas.height = Math.max(1, Math.round(srcH * scale));
@@ -340,6 +344,48 @@ export function buildOpenAIMessagePayload(
   return { role, content: combinedText };
 }
 
+/**
+ * Build OpenAI chat history while pruning visual attachments from earlier turns
+ * so multi-turn chats do not re-encode historical images/videos on every prompt.
+ */
+export function buildConversationMessagesPayload(
+  baseHistory: ChatMessageItem[],
+  userMsg: ChatMessageItem
+): OpenAIChatMessagePayload[] {
+  const allMessages = [...baseHistory, userMsg];
+  let lastVisualIdx = -1;
+  for (let i = 0; i < allMessages.length; i += 1) {
+    const hasVisual = allMessages[i].attachments?.some(
+      (att) => att.kind === "image" || att.kind === "video"
+    );
+    if (hasVisual) {
+      lastVisualIdx = i;
+    }
+  }
+
+  return allMessages.map((msg, idx) => {
+    const baseText =
+      msg.role === "assistant" ? extractCleanAssistantAnswer(msg.content) : msg.content;
+    if (idx === lastVisualIdx || !msg.attachments || msg.attachments.length === 0) {
+      return buildOpenAIMessagePayload(msg.role, baseText, msg.attachments);
+    }
+
+    const docAttachments: ChatAttachmentItem[] = [];
+    const omittedNotes: string[] = [];
+    for (const att of msg.attachments) {
+      if (att.kind === "image") {
+        omittedNotes.push(`[Previous image attachment: ${att.name}]`);
+      } else if (att.kind === "video") {
+        omittedNotes.push(`[Previous video attachment: ${att.name}]`);
+      } else {
+        docAttachments.push(att);
+      }
+    }
+    const mergedText = [baseText.trim(), ...omittedNotes].filter(Boolean).join("\n\n");
+    return buildOpenAIMessagePayload(msg.role, mergedText, docAttachments);
+  });
+}
+
 let messageSeq = 0;
 
 function createMessageId(prefix: string): string {
@@ -382,6 +428,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     () => new Set()
   );
   const [latestTokensPerSec, setLatestTokensPerSec] = useState<number | null>(null);
+  const [streamProgressText, setStreamProgressText] = useState<string | null>(null);
 
   const isMountedRef = useRef<boolean>(true);
   const extractionSessionRef = useRef<number>(0);
@@ -451,6 +498,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setEditingState(null, "");
     setExpandedThinkingIds(new Set());
     setLatestTokensPerSec(null);
+    setStreamProgressText(null);
     setIsStreaming(false);
     setMessages([]);
     setAttachments([]);
@@ -473,6 +521,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     clearCopyResetTimer();
     setCopiedMessageId(null);
     setEditingState(null, "");
+    setStreamProgressText(null);
     setIsStreaming(false);
     setIsDragOver(false);
     dragCounterRef.current = 0;
@@ -671,6 +720,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       abortControllerRef.current = null;
     }
     setIsStreaming(false);
+    setStreamProgressText(null);
     setMessages((prev) =>
       prev.filter((item) => !(item.role === "assistant" && item.content.trim() === ""))
     );
@@ -683,6 +733,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setEditingState(null, "");
     setExpandedThinkingIds(new Set());
     setLatestTokensPerSec(null);
+    setStreamProgressText(null);
     handleStopGeneration();
     setMessages([]);
     setAttachments([]);
@@ -729,18 +780,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       createdAt: Date.now(),
     };
 
-    const requestHistory: OpenAIChatMessagePayload[] = [
-      ...baseHistory.map((m) =>
-        buildOpenAIMessagePayload(
-          m.role,
-          m.role === "assistant" ? extractCleanAssistantAnswer(m.content) : m.content,
-          m.attachments
-        )
-      ),
-      buildOpenAIMessagePayload(userMsg.role, userMsg.content, userMsg.attachments),
-    ];
+    const requestHistory: OpenAIChatMessagePayload[] = buildConversationMessagesPayload(
+      baseHistory,
+      userMsg
+    );
 
     setMessages([...baseHistory, userMsg, assistantPlaceholder]);
+    setStreamProgressText(null);
     setIsStreaming(true);
 
     const controller = new AbortController();
@@ -761,6 +807,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         messages: requestHistory,
         maxTokens: DEFAULT_CHAT_MAX_TOKENS,
         signal: controller.signal,
+        onProgress: (progress) => {
+          if (!isMountedRef.current || abortControllerRef.current !== controller) {
+            return;
+          }
+          if (progress.message.trim()) {
+            setStreamProgressText(progress.message.trim());
+          }
+        },
         onFinishReason: (reason) => {
           if (!isMountedRef.current || abortControllerRef.current !== controller) {
             return;
@@ -785,6 +839,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         onToken: (token) => {
           if (!isMountedRef.current || abortControllerRef.current !== controller) {
             return;
+          }
+          if (!receivedAnyToken) {
+            setStreamProgressText(null);
           }
           receivedAnyToken = true;
           streamedChunkCount += 1;
@@ -903,6 +960,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         abortControllerRef.current = null;
         if (isMountedRef.current) {
           setIsStreaming(false);
+          setStreamProgressText(null);
         }
       }
       if (isMountedRef.current && (isLatestController || controller.signal.aborted)) {
@@ -1478,15 +1536,25 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                           )}
 
                           {isLastStreamingAssistant && !msg.content ? (
-                            <span
-                              className="chat-thinking-indicator"
-                              data-testid="chat-thinking-indicator"
-                              aria-label="AI is thinking"
-                            >
-                              <span className="chat-thinking-dot" />
-                              <span className="chat-thinking-dot" />
-                              <span className="chat-thinking-dot" />
-                            </span>
+                            <>
+                              <span
+                                className="chat-thinking-indicator"
+                                data-testid="chat-thinking-indicator"
+                                aria-label="AI is thinking"
+                              >
+                                <span className="chat-thinking-dot" />
+                                <span className="chat-thinking-dot" />
+                                <span className="chat-thinking-dot" />
+                              </span>
+                              {streamProgressText && (
+                                <span
+                                  className="chat-stream-progress-label"
+                                  data-testid="chat-stream-progress"
+                                >
+                                  {streamProgressText}
+                                </span>
+                              )}
+                            </>
                           ) : parsedAssistant?.hasThinking ? (
                             parsedAssistant.answer ? (
                               <MarkdownMessage

@@ -1899,9 +1899,26 @@ export const Dashboard: React.FC = () => {
       : modalModelTab === "custom"
         ? resolveCatalogModelForRoom(modalModel, catalogModels)
         : undefined;
+  const modalSelectedMmprojOverheadGb =
+    modalSelectedCatalogModel &&
+    modalSelectedCatalogModel.task !== "image" &&
+    modalSelectedCatalogModel.task !== "video" &&
+    (Boolean(modalSelectedCatalogModel.mmproj_filename?.trim()) ||
+      modalSelectedCatalogModel.modality === "vision")
+      ? modalSelectedCatalogModel.mmproj_filename?.toLowerCase().includes("q8")
+        ? 0.9
+        : 1.15
+      : 0;
   const modalRamAssessment =
     modalSelectedCatalogModel && modalSelectedCatalogModel.estimated_ram_gb > 0
-      ? assessNodeRamContribution(modalSelectedCatalogModel.estimated_ram_gb, sharedRamGb)
+      ? assessNodeRamContribution(
+          modalSelectedCatalogModel.estimated_ram_gb,
+          sharedRamGb,
+          undefined,
+          modalSelectedMmprojOverheadGb > 0
+            ? { mmprojSizeGb: modalSelectedMmprojOverheadGb }
+            : undefined
+        )
       : null;
 
   const generatedInviteString: string = modalRoomKey.trim()

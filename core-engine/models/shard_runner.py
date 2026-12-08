@@ -13,9 +13,10 @@ Complies with `.antigravity/rules.md` and `.antigravity/review.md`:
 
 from array import array
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 import gc
+import inspect
 import json
 import logging
 import math
@@ -25,6 +26,8 @@ import struct
 import threading
 import time
 from typing import Any
+
+import numpy as np
 
 from models.chat_normalizer import (
     UNIVERSAL_NATIVE_STOP_SEQUENCES,
@@ -37,6 +40,7 @@ from models.downloader import (
 )
 from models.gguf_shard_loader import (
     GgufSimpleKVCache,
+    build_causal_mask_with_non_causal_spans,
     can_load_gguf_pytorch_shard,
     load_gguf_pytorch_shard,
 )
@@ -46,7 +50,11 @@ from models.media_generator import (
     UniversalMediaGenerator,
     detect_generative_media_kind,
 )
-from models.vision_projector import MtmdShardedVisionProjector
+from models.vision_projector import (
+    MtmdShardedVisionProjector,
+    prune_and_downscale_vision_messages,
+    requires_unsupported_sharded_vision_layout,
+)
 
 logger = logging.getLogger("shardai.models.runner")
 
@@ -54,8 +62,20 @@ DEFAULT_HIDDEN_DIM: int = 4096
 DEFAULT_TOTAL_LAYERS: int = 32
 DEFAULT_NATIVE_LLAMA_N_CTX: int = 4096
 HIGH_RAM_NATIVE_LLAMA_N_CTX: int = 8192
+LOCAL_PREFILL_CHUNK_TOKENS: int = 512
 MAX_KV_CACHE_ENTRIES: int = 8
 KV_CACHE_TTL_SECONDS: float = 120.0
+
+
+def _resolve_local_prefill_chunk_tokens() -> int:
+    """Resolve local PyTorch prefill sub-batch size from `SHARDAI_LOCAL_PREFILL_CHUNK_TOKENS`."""
+    raw = os.getenv("SHARDAI_LOCAL_PREFILL_CHUNK_TOKENS", "").strip()
+    if raw:
+        try:
+            return max(1, min(4096, int(raw)))
+        except ValueError:
+            pass
+    return LOCAL_PREFILL_CHUNK_TOKENS
 
 
 def resolve_native_llama_n_ctx(max_ram_mb: int) -> int:
@@ -79,6 +99,7 @@ class _RequestSession:
     past_key_values: Any  # `transformers.cache_utils.DynamicCache` when PyTorch is active
     generated_ids: list[int] = field(default_factory=list)
     prev_decoded_text: str = ""
+    mrope_next_pos: int | None = None
 
 
 def _resolve_safetensors_files(model_dir: Path) -> list[Path]:
@@ -397,6 +418,18 @@ class ShardModelRunner:
     def supports_sharded_vision(self) -> bool:
         """Return True when the Head Node has an active `MtmdShardedVisionProjector` for P2P sharding."""
         return self._sharded_vision_projector is not None
+
+    @property
+    def requires_unsupported_sharded_vision_layout(self) -> bool:
+        """Return True when sharded VLM vision requires M-RoPE or bidirectional image attention."""
+        if self._is_media_model:
+            return False
+        arch = getattr(self._hf_config, "model_type", None)
+        return requires_unsupported_sharded_vision_layout(
+            self.model_id,
+            arch=str(arch) if arch else None,
+            projector=self._sharded_vision_projector,
+        )
 
     @property
     def has_vision_support(self) -> bool:
@@ -736,9 +769,28 @@ class ShardModelRunner:
                 and Path(self.mmproj_path).is_file()
             )
             resolved_n_ctx = resolve_native_llama_n_ctx(self.max_ram_mb)
+            effective_gpu_layers = n_layers
+            gguf_file = Path(gguf_path)
+            if self.use_mmap and gguf_file.is_file():
+                try:
+                    gguf_bytes = gguf_file.stat().st_size
+                except OSError:
+                    gguf_bytes = 0
+                if gguf_bytes >= (64 * 1024 * 1024):
+                    file_mb = float(gguf_bytes) / (1024.0 * 1024.0)
+                    mmproj_mb = 0.0
+                    if self.mmproj_path and Path(self.mmproj_path).is_file():
+                        try:
+                            mmproj_mb = float(Path(self.mmproj_path).stat().st_size) / (1024.0 * 1024.0)
+                        except OSError:
+                            mmproj_mb = 0.0
+                    per_layer_mb = max(1.0, file_mb / float(max(1, self.total_layers)))
+                    safe_gpu_budget_mb = max(0.0, (float(self.max_ram_mb) * 0.75) - mmproj_mb - 600.0)
+                    effective_gpu_layers = min(n_layers, max(0, int(safe_gpu_budget_mb // per_layer_mb)))
+
             llama_kwargs: dict[str, Any] = {
                 "model_path": gguf_path,
-                "n_gpu_layers": n_layers,
+                "n_gpu_layers": effective_gpu_layers,
                 "n_ctx": resolved_n_ctx,
                 # use_mmap=True -> pages missing weights from SSD (Disk Offload, no OOM);
                 # use_mlock must stay False so the OS is free to evict mapped pages.
@@ -746,6 +798,25 @@ class ShardModelRunner:
                 "use_mlock": False,
                 "verbose": False,
             }
+            try:
+                explicit_llama_params = {
+                    name
+                    for name, param in inspect.signature(Llama.__init__).parameters.items()
+                    if param.kind
+                    not in (inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+                }
+            except (TypeError, ValueError):
+                explicit_llama_params = set()
+            if (
+                "flash_attn" in explicit_llama_params
+                and os.getenv("SHARDAI_LLAMA_FLASH_ATTN", "true").strip().lower() != "false"
+            ):
+                llama_kwargs["flash_attn"] = True
+            if "n_batch" in explicit_llama_params:
+                llama_kwargs["n_batch"] = 1024
+            if "n_ubatch" in explicit_llama_params:
+                llama_kwargs["n_ubatch"] = 512
+
             if use_vision_projector and self.mmproj_path is not None:
                 chat_handler = select_llama_chat_handler(self.model_id, self.mmproj_path)
                 if chat_handler is not None:
@@ -811,12 +882,14 @@ class ShardModelRunner:
                 use_chat: bool = bool(messages)
                 if use_chat:
                     clean_messages = sanitize_chat_messages_for_model(messages) or messages
-                    if messages_contain_image(clean_messages) and not self.has_vision_support:
-                        raise ValueError(
-                            f"Model '{self.model_id}' does not support image or vision attachments "
-                            "(no vision projector loaded). Please switch to a Vision/Multimodal "
-                            "model or remove the image attachment."
-                        )
+                    if messages_contain_image(clean_messages):
+                        if not self.has_vision_support:
+                            raise ValueError(
+                                f"Model '{self.model_id}' does not support image or vision attachments "
+                                "(no vision projector loaded). Please switch to a Vision/Multimodal "
+                                "model or remove the image attachment."
+                            )
+                        clean_messages, _ = prune_and_downscale_vision_messages(clean_messages)
                     try:
                         stream = native_handle.create_chat_completion(
                             messages=clean_messages,
@@ -927,6 +1000,43 @@ class ShardModelRunner:
         """Drop KV-cache and decoding history for a completed/aborted request."""
         self._sessions.pop(request_id, None)
 
+    def get_request_kv_length(self, request_id: str) -> int:
+        """Return current KV-cache sequence length on this node for `request_id`."""
+        session = self._sessions.get(request_id)
+        if session is None or session.past_key_values is None:
+            return 0
+        try:
+            return int(session.past_key_values.get_seq_length(self.shard_layer_start))
+        except Exception:
+            return 0
+
+    def rollback_request_cache(self, request_id: str, new_seq_len: int) -> bool:
+        """Deterministically truncate KV-cache (and M-RoPE offset) for `request_id`."""
+        session = self._sessions.get(request_id)
+        if session is None or session.past_key_values is None:
+            return False
+        target_len = max(0, int(new_seq_len))
+        cache = session.past_key_values
+        cur_len = self.get_request_kv_length(request_id)
+        if cur_len <= target_len:
+            return False
+        if session.mrope_next_pos is not None:
+            delta = cur_len - target_len
+            session.mrope_next_pos = max(0, session.mrope_next_pos - delta)
+        truncate_fn = getattr(cache, "truncate", None)
+        if callable(truncate_fn):
+            truncate_fn(target_len)
+            return True
+        if hasattr(cache, "key_cache") and hasattr(cache, "value_cache"):
+            for i in range(len(cache.key_cache)):
+                if cache.key_cache[i] is not None and cache.key_cache[i].shape[-2] > target_len:
+                    cache.key_cache[i] = cache.key_cache[i][..., :target_len, :]
+                    cache.value_cache[i] = cache.value_cache[i][..., :target_len, :]
+            if hasattr(cache, "_seen_tokens"):
+                cache._seen_tokens = target_len
+            return True
+        return False
+
     @staticmethod
     def _flatten_message_content(content: Any) -> str:
         """Flatten string or OpenAI multimodal content blocks into plain text."""
@@ -1009,6 +1119,20 @@ class ShardModelRunner:
         approved_media_dir: Path | None = None,
     ) -> tuple[bytes, tuple[int, int]]:
         """Project multimodal `messages` (text + images/video frames) on Head Node and run Head layers."""
+        out_bytes, out_shape, _, _ = self.forward_multimodal_prefill_with_layout(
+            messages,
+            request_id=request_id,
+            approved_media_dir=approved_media_dir,
+        )
+        return out_bytes, out_shape
+
+    def forward_multimodal_prefill_with_layout(
+        self,
+        messages: list[dict[str, Any]],
+        request_id: str = "default",
+        approved_media_dir: Path | None = None,
+    ) -> tuple[bytes, tuple[int, int], np.ndarray | None, list[tuple[int, int]]]:
+        """Project multimodal `messages` and return `(hidden_bytes, shape, mrope_pos, spans)`."""
         if not self._is_real_pytorch or self._sharded_vision_projector is None:
             raise RuntimeError(
                 "Sharded multimodal vision projector is not active on this Head Node."
@@ -1023,18 +1147,40 @@ class ShardModelRunner:
                 ids_t = torch.tensor([list(token_ids)], dtype=torch.long)
                 return self._embed_tokens(ids_t).squeeze(0).to(device="cpu", dtype=torch.float32)
 
-        embd_2d = self._sharded_vision_projector.project_messages_to_embeddings(
+        clean_messages, _ = prune_and_downscale_vision_messages(
             messages,
-            _embed_ids,
             approved_media_dir=approved_media_dir,
         )
+        proj = self._sharded_vision_projector
+        mrope_positions: np.ndarray | None = None
+        non_causal_spans: list[tuple[int, int]] = []
+        layout_fn = getattr(proj, "project_messages_with_layout", None)
+        if callable(layout_fn):
+            layout = layout_fn(
+                clean_messages,
+                _embed_ids,
+                approved_media_dir=approved_media_dir,
+            )
+            embd_2d = layout.embeddings
+            mrope_positions = layout.mrope_positions
+            non_causal_spans = list(layout.non_causal_spans)
+        else:
+            embd_2d = proj.project_messages_to_embeddings(
+                clean_messages,
+                _embed_ids,
+                approved_media_dir=approved_media_dir,
+            )
+
         seq_len, hidden_dim = int(embd_2d.shape[0]), int(embd_2d.shape[1])
-        return self.forward_pass(
+        hidden_bytes, out_shape = self.forward_pass(
             embd_2d.numpy().tobytes(),
             shape=(seq_len, hidden_dim),
             request_id=request_id,
             step_index=0,
+            mrope_positions=mrope_positions,
+            non_causal_spans=non_causal_spans,
         )
+        return hidden_bytes, out_shape, mrope_positions, non_causal_spans
 
     def generate_media(
         self,
@@ -1130,6 +1276,8 @@ class ShardModelRunner:
         shape: tuple[int, int] | None = None,
         request_id: str = "default",
         step_index: int = 0,
+        mrope_positions: np.ndarray | None = None,
+        non_causal_spans: Sequence[tuple[int, int]] | None = None,
     ) -> tuple[bytes, tuple[int, int]]:
         """Run input tokens or upstream hidden-state tensor through this node's assigned layers."""
         # Real PyTorch Layer-Sharded Execution Path
@@ -1160,58 +1308,116 @@ class ShardModelRunner:
                     )
 
                 seq_len = int(hidden_states.shape[1])
-                past_len: int = int(
-                    session.past_key_values.get_seq_length(self.shard_layer_start)
+                chunk_size = _resolve_local_prefill_chunk_tokens()
+                is_gemma3_text = (
+                    getattr(self._hf_config, "model_type", "") == "gemma3_text"
+                    and isinstance(getattr(self._hf_config, "layer_types", None), (list, tuple))
                 )
-                position_ids = torch.arange(
-                    past_len, past_len + seq_len, dtype=torch.long, device=target_device
-                ).unsqueeze(0)
-                cache_position = torch.arange(
-                    past_len, past_len + seq_len, dtype=torch.long, device=target_device
-                )
+                layer_types = getattr(self._hf_config, "layer_types", None)
+                chunk_outputs: list[torch.Tensor] = []
 
-                position_embeddings: Any = None
-                if self._rotary_emb is not None:
-                    layer_types = getattr(self._hf_config, "layer_types", None)
-                    if (
-                        getattr(self._hf_config, "model_type", "") == "gemma3_text"
-                        and isinstance(layer_types, (list, tuple))
-                    ):
-                        position_embeddings = {
-                            lt: self._rotary_emb(hidden_states, position_ids, lt)
-                            for lt in set(layer_types)
-                        }
+                for offset in range(0, seq_len, chunk_size):
+                    chunk_hidden = hidden_states[:, offset : offset + chunk_size, :]
+                    chunk_seq_len = int(chunk_hidden.shape[1])
+                    chunk_past_len = int(
+                        session.past_key_values.get_seq_length(self.shard_layer_start)
+                    )
+                    if mrope_positions is not None and step_index == 0:
+                        pos_arr = np.asarray(mrope_positions, dtype=np.int64)
+                        pos_slice = pos_arr[:, offset : offset + chunk_seq_len]
+                        rope_position_ids = torch.from_numpy(
+                            np.ascontiguousarray(pos_slice[:, None, :])
+                        ).to(device=target_device, dtype=torch.long)
+                        position_ids = torch.arange(
+                            chunk_past_len,
+                            chunk_past_len + chunk_seq_len,
+                            dtype=torch.long,
+                            device=target_device,
+                        ).unsqueeze(0)
+                    elif session.mrope_next_pos is not None:
+                        pos_start = session.mrope_next_pos + offset
+                        position_ids = torch.arange(
+                            pos_start,
+                            pos_start + chunk_seq_len,
+                            dtype=torch.long,
+                            device=target_device,
+                        ).unsqueeze(0)
+                        rope_position_ids = position_ids
                     else:
-                        position_embeddings = self._rotary_emb(hidden_states, position_ids)
-
-                attention_mask: torch.Tensor | None = None
-                if seq_len > 1:
-                    total_kv_len = past_len + seq_len
-                    min_val = torch.finfo(hidden_states.dtype).min
-                    mask = torch.full(
-                        (1, 1, seq_len, total_kv_len),
-                        fill_value=min_val,
-                        dtype=hidden_states.dtype,
+                        position_ids = torch.arange(
+                            chunk_past_len,
+                            chunk_past_len + chunk_seq_len,
+                            dtype=torch.long,
+                            device=target_device,
+                        ).unsqueeze(0)
+                        rope_position_ids = position_ids
+                    cache_position = torch.arange(
+                        chunk_past_len,
+                        chunk_past_len + chunk_seq_len,
+                        dtype=torch.long,
                         device=target_device,
                     )
-                    attention_mask = torch.triu(mask, diagonal=1 + past_len)
 
-                for layer in self._layers:
-                    layer_pos_emb = (
-                        position_embeddings.get(getattr(layer, "attention_type", "full_attention"))
-                        if isinstance(position_embeddings, dict)
-                        else position_embeddings
-                    )
-                    layer_out = layer(
-                        hidden_states,
-                        attention_mask=attention_mask,
-                        position_ids=position_ids,
-                        past_key_values=session.past_key_values,
-                        use_cache=True,
-                        cache_position=cache_position,
-                        position_embeddings=layer_pos_emb,
-                    )
-                    hidden_states = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+                    position_embeddings: Any = None
+                    if self._rotary_emb is not None:
+                        if is_gemma3_text and isinstance(layer_types, (list, tuple)):
+                            position_embeddings = {
+                                lt: self._rotary_emb(chunk_hidden, rope_position_ids, lt)
+                                for lt in set(layer_types)
+                            }
+                        else:
+                            position_embeddings = self._rotary_emb(chunk_hidden, rope_position_ids)
+
+                    attention_mask: torch.Tensor | None = None
+                    if non_causal_spans and step_index == 0:
+                        attention_mask = build_causal_mask_with_non_causal_spans(
+                            seq_len=chunk_seq_len,
+                            kv_len=chunk_past_len + chunk_seq_len,
+                            non_causal_spans=non_causal_spans,
+                            dtype=chunk_hidden.dtype,
+                            device=target_device,
+                        )
+                    elif chunk_seq_len > 1 and not (
+                        self._use_simple_kv_cache and chunk_past_len == 0
+                    ):
+                        total_kv_len = chunk_past_len + chunk_seq_len
+                        min_val = torch.finfo(chunk_hidden.dtype).min
+                        mask = torch.full(
+                            (1, 1, chunk_seq_len, total_kv_len),
+                            fill_value=min_val,
+                            dtype=chunk_hidden.dtype,
+                            device=target_device,
+                        )
+                        attention_mask = torch.triu(mask, diagonal=1 + chunk_past_len)
+
+                    for layer in self._layers:
+                        layer_pos_emb = (
+                            position_embeddings.get(getattr(layer, "attention_type", "full_attention"))
+                            if isinstance(position_embeddings, dict)
+                            else position_embeddings
+                        )
+                        layer_out = layer(
+                            chunk_hidden,
+                            attention_mask=attention_mask,
+                            position_ids=position_ids,
+                            past_key_values=session.past_key_values,
+                            use_cache=True,
+                            cache_position=cache_position,
+                            position_embeddings=layer_pos_emb,
+                        )
+                        chunk_hidden = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+                    chunk_outputs.append(chunk_hidden)
+
+                if mrope_positions is not None and step_index == 0:
+                    session.mrope_next_pos = int(np.max(mrope_positions)) + 1
+                elif session.mrope_next_pos is not None:
+                    session.mrope_next_pos += seq_len
+
+                hidden_states = (
+                    chunk_outputs[0]
+                    if len(chunk_outputs) == 1
+                    else torch.cat(chunk_outputs, dim=1)
+                )
 
                 out_f32 = (
                     hidden_states.squeeze(0)
@@ -1349,6 +1555,82 @@ class ShardModelRunner:
         raise RuntimeError(
             "Model weights are not loaded for inference. Please reload the model and try again."
         )
+
+    def decode_multi_step_tokens(
+        self,
+        hidden_state_bytes: bytes,
+        shape: tuple[int, int] | None = None,
+        *,
+        step_index: int = 0,
+        max_tokens: int = 4096,
+        request_id: str = "default",
+    ) -> list[tuple[int, str, bool]]:
+        """Decode argmax tokens for every position in `hidden_state_bytes` in one `lm_head` call."""
+        if not self._is_real_pytorch or self._norm is None or self._lm_head is None:
+            raise RuntimeError("Tail node norm/lm_head is not loaded.")
+
+        import torch  # type: ignore[import-not-found]
+
+        with torch.inference_mode():
+            if shape is not None:
+                seq_len, hidden_dim = shape
+            else:
+                num_floats = len(hidden_state_bytes) // 4
+                seq_len = max(1, num_floats // self.hidden_dim)
+                hidden_dim = self.hidden_dim
+            hidden = (
+                torch.frombuffer(bytearray(hidden_state_bytes), dtype=torch.float32)
+                .reshape(1, seq_len, hidden_dim)
+                .to(device=self._device, dtype=self._compute_dtype)
+            )
+            normed = self._norm(hidden)
+            logits = self._lm_head(normed)[0].to(device="cpu", dtype=torch.float32)
+            softcap = getattr(self._hf_config, "final_logit_softcapping", None)
+            if (
+                not isinstance(softcap, bool)
+                and isinstance(softcap, (int, float))
+                and softcap > 0
+            ):
+                logits = torch.tanh(logits / float(softcap)) * float(softcap)
+
+            token_ids_batch = torch.argmax(logits, dim=-1).tolist()
+            results: list[tuple[int, str, bool]] = []
+            for idx, raw_id in enumerate(token_ids_batch):
+                tid = int(raw_id)
+                is_eos = (tid in self._eos_token_ids) or ((step_index + idx + 1) >= max_tokens)
+                results.append((tid, "", is_eos))
+            return results
+
+    def commit_verified_tokens(
+        self,
+        request_id: str,
+        verified_tokens: list[tuple[int, str, bool]],
+        *,
+        step_index: int = 0,
+    ) -> list[tuple[int, str, bool]]:
+        """Record verified tokens on Tail session and decode exact incremental UTF-8 deltas."""
+        session = self._sessions.get(request_id)
+        if session is None:
+            session = self._get_or_create_session(request_id, step_index)
+        out: list[tuple[int, str, bool]] = []
+        should_release = False
+        for tid, _, is_eos in verified_tokens:
+            session.generated_ids.append(int(tid))
+            if self._tokenizer is not None:
+                full_decoded: str = self._tokenizer.decode(
+                    session.generated_ids,
+                    skip_special_tokens=True,
+                )
+                delta = full_decoded[len(session.prev_decoded_text) :]
+                session.prev_decoded_text = full_decoded
+            else:
+                delta = "" if tid in self._eos_token_ids else f"<{tid}>"
+            out.append((int(tid), delta, bool(is_eos)))
+            if is_eos:
+                should_release = True
+        if should_release:
+            self.release_request_cache(request_id)
+        return out
 
     def release(self) -> None:
         """Explicitly release any native model handles and KV-caches to prevent RAM leaks."""

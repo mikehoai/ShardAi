@@ -114,18 +114,44 @@ def _ceil_half_gb(value: float) -> float:
     return math.ceil(value * 2.0 - 1e-9) / 2.0
 
 
+def estimate_vision_mmproj_overhead_gb(
+    model_id: str,
+    mmproj_path: Path | None = None,
+    mmproj_filename: str | None = None,
+) -> float:
+    """Estimate RAM/VRAM overhead (projector weights + vision encoder scratch) for VLM Head nodes.
+
+    Returns `0.0` when neither `mmproj_path` nor `mmproj_filename` is provided so plain-text
+    models and legacy unit tests keep exact baseline allocations.
+    """
+    _ = model_id
+    if mmproj_path is not None and mmproj_path.is_file():
+        st_size = mmproj_path.stat().st_size
+        if st_size > 1_048_576:
+            return round((st_size / float(1024**3)) + 0.45, 3)
+
+    if mmproj_filename is not None and mmproj_filename.strip():
+        lowered = mmproj_filename.strip().lower()
+        return 0.90 if "q8" in lowered else 1.15
+
+    return 0.0
+
+
 def calculate_room_ram_requirements(
     model_id: str,
     node_count: int = 1,
     model_size_gb: float | None = None,
     total_layers: int | None = None,
+    mmproj_path: Path | None = None,
+    mmproj_filename: str | None = None,
 ) -> RoomRamRequirements:
     """Calculate minimum and stable physical room RAM for a 1-node or N-node shard swarm.
 
     With native `libggml` zero-copy quantized execution, weights remain compressed in RAM
     (no BF16/FP32 weight expansion), while each peer incurs per-node KV-cache/runtime
     overhead (`0.60 GB` or `0.35 GB` for <= 1.5 GB models) plus floor-rounding shard slack
-    for multi-node partitioning and a 10% KV-growth safety buffer.
+    for multi-node partitioning and a 10% KV-growth safety buffer. Vision models also account
+    for Head-node `mmproj` weights and encoder activation buffers when provided.
     """
     safe_nodes = max(1, int(node_count))
     resolved_size, resolved_layers, per_node_overhead = _resolve_model_ram_metadata(
@@ -133,11 +159,21 @@ def calculate_room_ram_requirements(
         model_size_gb=model_size_gb,
         total_layers=total_layers,
     )
+    vision_overhead = estimate_vision_mmproj_overhead_gb(
+        model_id=model_id,
+        mmproj_path=mmproj_path,
+        mmproj_filename=mmproj_filename,
+    )
     per_layer_gb = resolved_size / float(resolved_layers)
     shard_rounding_slack = float(safe_nodes - 1) * per_layer_gb
     safety_margin = max(0.2, 0.10 * resolved_size)
 
-    raw_min = resolved_size + (float(safe_nodes) * per_node_overhead) + shard_rounding_slack
+    raw_min = (
+        resolved_size
+        + (float(safe_nodes) * per_node_overhead)
+        + shard_rounding_slack
+        + vision_overhead
+    )
     raw_stable = raw_min + safety_margin
     stable_room_ram_gb = _ceil_half_gb(raw_stable)
 
@@ -162,6 +198,8 @@ def calculate_max_layers(
     requested_start: int = 0,
     explicit_total_layers: int | None = None,
     explicit_model_size_gb: float | None = None,
+    mmproj_path: Path | None = None,
+    mmproj_filename: str | None = None,
 ) -> LayerAllocationPlan:
     """Compute the maximum transformer layers (`n_layers`) safely loadable within `ram_gb`.
 
@@ -226,17 +264,28 @@ def calculate_max_layers(
     per_layer_gb: float = model_size_gb / float(total_layers)
     per_layer_mb: float = round(per_layer_gb * 1024.0, 2)
 
-    usable_for_layers_gb: float = max(0.0, float(ram_gb) - base_overhead_gb)
+    safe_start: int = max(0, min(requested_start, total_layers - 1))
+    vision_overhead_gb: float = (
+        estimate_vision_mmproj_overhead_gb(
+            model_id=model_id,
+            mmproj_path=mmproj_path,
+            mmproj_filename=mmproj_filename,
+        )
+        if safe_start == 0
+        else 0.0
+    )
+    effective_overhead_gb: float = base_overhead_gb + vision_overhead_gb
+
+    usable_for_layers_gb: float = max(0.0, float(ram_gb) - effective_overhead_gb)
     max_loadable: int = math.floor(usable_for_layers_gb / per_layer_gb)
 
-    safe_start: int = max(0, min(requested_start, total_layers - 1))
     remaining_layers: int = total_layers - safe_start
     n_layers: int = max(1, min(remaining_layers, max_loadable))
     shard_end: int = safe_start + n_layers - 1
 
     estimated_ram_mb: int = min(
         ram_gb * 1024,
-        round((base_overhead_gb + (n_layers * per_layer_gb)) * 1024.0),
+        round((effective_overhead_gb + (n_layers * per_layer_gb)) * 1024.0),
     )
 
     logger.info(

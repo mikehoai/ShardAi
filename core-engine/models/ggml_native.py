@@ -14,7 +14,7 @@ weights (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`,
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import os
 from pathlib import Path
@@ -55,6 +55,8 @@ GGML_TYPE_F32_ID: int = 0
 GGML_TENSOR_ALIGNMENT: int = 32
 _GGML_BACKEND_DEVICE_TYPE_GPU: int = 1
 _GGML_TYPE_COUNT: int = 40
+_PREFILL_GRAPH_BUCKETS: tuple[int, ...] = (1, 8, 32, 64, 128, 256, 512)
+_MAX_CACHED_PREFILL_GRAPHS: int = 8
 
 
 def _alloc_aligned_cpu_u8(
@@ -191,6 +193,18 @@ class _GgmlCApi:
             ctypes.c_void_p,
         ]
         self.lib_base.ggml_mul_mat.restype = ctypes.c_void_p
+        self.has_silu_mul: bool = hasattr(self.lib_base, "ggml_silu") and hasattr(
+            self.lib_base, "ggml_mul"
+        )
+        if self.has_silu_mul:
+            self.lib_base.ggml_silu.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self.lib_base.ggml_silu.restype = ctypes.c_void_p
+            self.lib_base.ggml_mul.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            self.lib_base.ggml_mul.restype = ctypes.c_void_p
         self.lib_base.ggml_new_graph.argtypes = [ctypes.c_void_p]
         self.lib_base.ggml_new_graph.restype = ctypes.c_void_p
         self.lib_base.ggml_build_forward_expand.argtypes = [
@@ -332,6 +346,7 @@ class GgmlWeightHandle:
     w_buf: int
     w_tensor: int
     decode_graph: _CachedGraph | None = None
+    prefill_graphs: dict[int, _CachedGraph] = field(default_factory=dict)
 
 
 class GgmlNativeEngine:
@@ -345,6 +360,7 @@ class GgmlNativeEngine:
         self._backend: int | None = None
         self._handles: list[GgmlWeightHandle] = []
         self._weight_refs: list[torch.Tensor] = []
+        self._swiglu_graphs: dict[tuple[int, int, int, int], _CachedGraph] = {}
 
         choice = (
             (preferred if preferred is not None else os.getenv("SHARDAI_GGML_BACKEND", "auto"))
@@ -588,6 +604,129 @@ class GgmlNativeEngine:
         api.lib_base.ggml_free(graph.g_ctx)
         api.lib_base.ggml_gallocr_free(graph.gallocr)
 
+    @staticmethod
+    def _resolve_bucket_rows(n_rows: int) -> int | None:
+        """Map `n_rows` onto the smallest bucket `<= 512`, else `None`."""
+        for b in _PREFILL_GRAPH_BUCKETS:
+            if b >= n_rows:
+                return b
+        return None
+
+    def _build_fused_swiglu_graph(
+        self,
+        w_gate: GgmlWeightHandle,
+        w_up: GgmlWeightHandle,
+        w_down: GgmlWeightHandle,
+        n_rows: int,
+    ) -> _CachedGraph:
+        """Build and allocate a fused `down(silu(gate(x)) * up(x))` GGML graph."""
+        api = self._api
+        if not api.has_silu_mul:
+            raise RuntimeError("libggml-base does not export ggml_silu/ggml_mul")
+        ctx_size = max(16384, api.tensor_overhead * 32 + api.graph_overhead)
+        gallocr = api.lib_base.ggml_gallocr_new(self._default_buft)
+        if not gallocr:
+            raise RuntimeError("ggml_gallocr_new failed for fused SwiGLU")
+        g_ctx = api.lib_base.ggml_init(_GgmlInitParams(ctx_size, None, True))
+        if not g_ctx:
+            api.lib_base.ggml_gallocr_free(gallocr)
+            raise RuntimeError("ggml_init failed for fused SwiGLU")
+
+        try:
+            x_tensor = api.lib_base.ggml_new_tensor_2d(
+                g_ctx, GGML_TYPE_F32_ID, int(w_gate.in_features), int(n_rows)
+            )
+            gate_out = api.lib_base.ggml_mul_mat(g_ctx, w_gate.w_tensor, x_tensor)
+            up_out = api.lib_base.ggml_mul_mat(g_ctx, w_up.w_tensor, x_tensor)
+            gate_act = api.lib_base.ggml_silu(g_ctx, gate_out)
+            gated = api.lib_base.ggml_mul(g_ctx, gate_act, up_out)
+            y_tensor = api.lib_base.ggml_mul_mat(g_ctx, w_down.w_tensor, gated)
+            gf = api.lib_base.ggml_new_graph(g_ctx)
+            if not all((x_tensor, gate_out, up_out, gate_act, gated, y_tensor, gf)):
+                raise RuntimeError("Failed to construct fused SwiGLU GGML graph")
+            api.lib_base.ggml_build_forward_expand(gf, y_tensor)
+            if not bool(api.lib_base.ggml_gallocr_alloc_graph(gallocr, gf)):
+                raise RuntimeError("ggml_gallocr_alloc_graph failed for fused SwiGLU")
+            return _CachedGraph(
+                g_ctx=int(g_ctx),
+                gallocr=int(gallocr),
+                gf=int(gf),
+                x_tensor=int(x_tensor),
+                y_tensor=int(y_tensor),
+            )
+        except Exception:
+            api.lib_base.ggml_free(g_ctx)
+            api.lib_base.ggml_gallocr_free(gallocr)
+            raise
+
+    def fused_swiglu_mlp(
+        self,
+        x_2d_f32: np.ndarray,
+        w_gate: GgmlWeightHandle,
+        w_up: GgmlWeightHandle,
+        w_down: GgmlWeightHandle,
+    ) -> np.ndarray:
+        """Compute `down(silu(gate(x)) * up(x))` in one native GGML compute graph."""
+        if (
+            x_2d_f32.ndim != 2
+            or int(x_2d_f32.shape[0]) <= 0
+            or int(x_2d_f32.shape[1]) != w_gate.in_features
+        ):
+            raise ValueError(
+                f"Expected 2D input with width {w_gate.in_features}, got {x_2d_f32.shape}"
+            )
+        if w_up.in_features != w_gate.in_features or w_up.out_features != w_gate.out_features:
+            raise ValueError("gate and up weight shapes do not match")
+        if w_down.in_features != w_gate.out_features or w_down.out_features != w_gate.in_features:
+            raise ValueError("down weight shape incompatible with gate/up projections")
+
+        x_contig = np.ascontiguousarray(x_2d_f32, dtype=np.float32)
+        n_rows = int(x_contig.shape[0])
+        bucket_rows = self._resolve_bucket_rows(n_rows)
+        exec_rows = bucket_rows if bucket_rows is not None else n_rows
+        if exec_rows > n_rows:
+            x_exec = np.zeros((exec_rows, w_gate.in_features), dtype=np.float32)
+            x_exec[:n_rows] = x_contig
+        else:
+            x_exec = x_contig
+        out_np = np.empty((n_rows, w_down.out_features), dtype=np.float32)
+
+        with self._lock:
+            if self._closed or self._backend is None:
+                raise RuntimeError("GgmlNativeEngine is closed")
+            api = self._api
+            ephemeral: _CachedGraph | None = None
+            cache_key = (id(w_gate), id(w_up), id(w_down), exec_rows)
+            if bucket_rows is not None:
+                graph = self._swiglu_graphs.get(cache_key)
+                if graph is None:
+                    graph = self._build_fused_swiglu_graph(w_gate, w_up, w_down, exec_rows)
+                    if len(self._swiglu_graphs) < 256:
+                        self._swiglu_graphs[cache_key] = graph
+                    else:
+                        ephemeral = graph
+            else:
+                ephemeral = self._build_fused_swiglu_graph(w_gate, w_up, w_down, exec_rows)
+                graph = ephemeral
+
+            try:
+                api.lib_base.ggml_backend_tensor_set(
+                    graph.x_tensor, x_exec.ctypes.data, 0, x_exec.nbytes
+                )
+                rc = int(api.lib_base.ggml_backend_graph_compute(self._backend, graph.gf))
+                if rc != 0:
+                    raise RuntimeError(
+                        f"ggml_backend_graph_compute failed in fused SwiGLU (status={rc})"
+                    )
+                api.lib_base.ggml_backend_tensor_get(
+                    graph.y_tensor, out_np.ctypes.data, 0, out_np.nbytes
+                )
+            finally:
+                if ephemeral is not None:
+                    self._free_graph(ephemeral)
+
+        return out_np
+
     def matmul(self, handle: GgmlWeightHandle, x_2d_f32: np.ndarray) -> np.ndarray:
         """Compute `x_2d_f32 @ W.T` directly against quantized `handle` weights."""
         if (
@@ -600,6 +739,13 @@ class GgmlNativeEngine:
             )
         x_contig = np.ascontiguousarray(x_2d_f32, dtype=np.float32)
         n_rows = int(x_contig.shape[0])
+        bucket_rows = self._resolve_bucket_rows(n_rows)
+        exec_rows = bucket_rows if bucket_rows is not None else n_rows
+        if exec_rows > n_rows:
+            x_exec = np.zeros((exec_rows, handle.in_features), dtype=np.float32)
+            x_exec[:n_rows] = x_contig
+        else:
+            x_exec = x_contig
         out_np = np.empty((n_rows, handle.out_features), dtype=np.float32)
 
         with self._lock:
@@ -611,13 +757,23 @@ class GgmlNativeEngine:
                 if handle.decode_graph is None:
                     handle.decode_graph = self._build_compute_graph(handle, 1)
                 graph = handle.decode_graph
+            elif bucket_rows is not None:
+                cached = handle.prefill_graphs.get(bucket_rows)
+                if cached is None:
+                    if len(handle.prefill_graphs) < _MAX_CACHED_PREFILL_GRAPHS:
+                        cached = self._build_compute_graph(handle, bucket_rows)
+                        handle.prefill_graphs[bucket_rows] = cached
+                    else:
+                        ephemeral_graph = self._build_compute_graph(handle, exec_rows)
+                        cached = ephemeral_graph
+                graph = cached
             else:
-                ephemeral_graph = self._build_compute_graph(handle, n_rows)
+                ephemeral_graph = self._build_compute_graph(handle, exec_rows)
                 graph = ephemeral_graph
 
             try:
                 api.lib_base.ggml_backend_tensor_set(
-                    graph.x_tensor, x_contig.ctypes.data, 0, x_contig.nbytes
+                    graph.x_tensor, x_exec.ctypes.data, 0, x_exec.nbytes
                 )
                 rc = int(api.lib_base.ggml_backend_graph_compute(self._backend, graph.gf))
                 if rc != 0:
@@ -638,6 +794,12 @@ class GgmlNativeEngine:
                 return
             self._closed = True
             api = self._api
+            for graph in self._swiglu_graphs.values():
+                try:
+                    self._free_graph(graph)
+                except Exception:
+                    pass
+            self._swiglu_graphs.clear()
             for handle in self._handles:
                 if handle.decode_graph is not None:
                     try:
@@ -645,6 +807,12 @@ class GgmlNativeEngine:
                     except Exception:
                         pass
                     handle.decode_graph = None
+                for p_graph in handle.prefill_graphs.values():
+                    try:
+                        self._free_graph(p_graph)
+                    except Exception:
+                        pass
+                handle.prefill_graphs.clear()
                 try:
                     api.lib_base.ggml_backend_buffer_free(handle.w_buf)
                 except Exception:
