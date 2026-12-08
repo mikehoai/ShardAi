@@ -816,6 +816,36 @@ def _from_pretrained_with_qwen3vl_fallback(
         raise
 
 
+def _is_empty_media_output(outputs: Any) -> bool:
+    """Return True when pipeline image/frame outputs are None or empty without boolean-evaluating tensors."""
+    if outputs is None:
+        return True
+    if isinstance(outputs, torch.Tensor):
+        return int(outputs.numel()) == 0
+    if isinstance(outputs, np.ndarray):
+        return int(outputs.size) == 0
+    if hasattr(outputs, "__len__"):
+        return len(outputs) == 0
+    return not bool(outputs)
+
+
+def _tensor_image_to_hwc_numpy(image_tensor: torch.Tensor) -> np.ndarray:
+    """Convert a 3D `(C, H, W)` or `(H, W, C)` torch image tensor into `[0, 1]` float or uint8 HWC numpy."""
+    t = image_tensor.detach().cpu()
+    if t.ndim != 3:
+        raise ValueError(f"Expected 3D image tensor, got shape {tuple(t.shape)}.")
+    if t.shape[0] in (1, 3, 4) and t.shape[-1] not in (1, 3, 4):
+        t = t.permute(1, 2, 0)
+    if t.dtype == torch.uint8:
+        return t.numpy()
+    t = t.float()
+    if float(t.min().item()) < 0.0:
+        t = (t.clamp(-1.0, 1.0) + 1.0) / 2.0
+    else:
+        t = t.clamp(0.0, 1.0)
+    return t.numpy()
+
+
 def _save_pil_image_to_png(image: Any, target_path: Path) -> tuple[int, int]:
     """Save a `PIL.Image.Image` or numpy HWC array to `target_path` as PNG and return `(width, height)`."""
     from PIL import Image  # type: ignore[import-not-found]
@@ -1680,6 +1710,7 @@ class UniversalMediaGenerator:
                 and isinstance(pipe_vae, torch.nn.Module)
                 and callable(getattr(pipe_vae, "decode", None))
                 and has_live_denoiser
+                and self._supports_sequential_solo_latent_decode(pipe, pipe_vae)
             ):
                 sequential_vae = pipe_vae
                 try:
@@ -1699,16 +1730,33 @@ class UniversalMediaGenerator:
                 raw_latents = getattr(result, "images", None)
                 if raw_latents is None:
                     raw_latents = getattr(result, "frames", None)
-                if isinstance(raw_latents, torch.Tensor) and raw_latents.ndim in (4, 5):
+                if isinstance(raw_latents, torch.Tensor):
+                    if raw_latents.ndim == 3 and self._has_compatible_unpack_latents(pipe):
+                        unpack_h = int(call_kwargs.get("height", target_h))
+                        unpack_w = int(call_kwargs.get("width", target_w))
+                        vae_scale_factor = self._resolve_pipe_vae_scale_factor(
+                            pipe, sequential_vae
+                        )
+                        raw_latents = pipe._unpack_latents(
+                            raw_latents, unpack_h, unpack_w, vae_scale_factor
+                        )
+                    if raw_latents.ndim not in (4, 5):
+                        raise RuntimeError(
+                            f"Sequential Solo pipeline '{type(pipe).__name__}' returned unsupported "
+                            f"{raw_latents.ndim}D latent tensor of shape {tuple(raw_latents.shape)}."
+                        )
+                    image_processor = getattr(pipe, "image_processor", None)
                     for attr in denoiser_attrs:
                         if hasattr(pipe, attr) and getattr(pipe, attr, None) is not None:
                             setattr(pipe, attr, None)
-                    self._pipe = None
-                    self._flush_device_cache()
+                    had_pipe_ref = self._pipe is not None
+                    self._release_pipe_unlocked()
+                    if not had_pipe_ref:
+                        self._flush_device_cache()
                     artifact = self._decode_sequential_solo_latents(
                         vae=sequential_vae,
                         latents=raw_latents,
-                        image_processor=getattr(pipe, "image_processor", None),
+                        image_processor=image_processor,
                     )
                     del sequential_vae
                     self._flush_device_cache()
@@ -1719,11 +1767,34 @@ class UniversalMediaGenerator:
 
             if self.media_kind == "image":
                 images = getattr(result, "images", None)
-                if not images:
+                if _is_empty_media_output(images):
                     raise RuntimeError("Image generation pipeline returned no output images.")
+                if isinstance(images, torch.Tensor):
+                    if images.ndim != 4:
+                        raise RuntimeError(
+                            f"Image generation pipeline returned unexpected {images.ndim}D tensor output "
+                            f"of shape {tuple(images.shape)}."
+                        )
+                    image_processor = getattr(pipe, "image_processor", None)
+                    first_img: Any = None
+                    if image_processor is not None and callable(
+                        getattr(image_processor, "postprocess", None)
+                    ):
+                        try:
+                            post_imgs = image_processor.postprocess(images, output_type="pil")
+                            if not _is_empty_media_output(post_imgs):
+                                first_img = post_imgs[0]
+                        except Exception:
+                            first_img = None
+                    if first_img is None:
+                        first_img = _tensor_image_to_hwc_numpy(images[0])
+                elif isinstance(images, np.ndarray):
+                    first_img = images[0] if images.ndim == 4 else images
+                else:
+                    first_img = images[0]
                 filename = f"{media_stem}.png"
                 out_path = self.media_dir / filename
-                w, h = _save_pil_image_to_png(images[0], out_path)
+                w, h = _save_pil_image_to_png(first_img, out_path)
                 return GeneratedMediaArtifact(
                     media_id=media_stem,
                     filename=filename,
@@ -1738,7 +1809,7 @@ class UniversalMediaGenerator:
             raw_frames = getattr(result, "frames", None)
             if raw_frames is None:
                 raw_frames = getattr(result, "images", None)
-            if raw_frames is None:
+            if _is_empty_media_output(raw_frames):
                 raise RuntimeError("Video generation pipeline returned no video frames.")
             # `result.frames` in diffusers video pipelines is often `list[list[PIL.Image]]` or `(B, F, H, W, C)`
             if isinstance(raw_frames, (list, tuple)) and raw_frames and isinstance(
@@ -1747,6 +1818,17 @@ class UniversalMediaGenerator:
                 frame_seq: Sequence[Any] = raw_frames[0]
             elif isinstance(raw_frames, np.ndarray) and raw_frames.ndim == 5:
                 frame_seq = [raw_frames[0, i] for i in range(raw_frames.shape[1])]
+            elif isinstance(raw_frames, torch.Tensor):
+                if raw_frames.ndim != 5:
+                    raise RuntimeError(
+                        f"Video generation pipeline returned unexpected {raw_frames.ndim}D tensor output "
+                        f"of shape {tuple(raw_frames.shape)}."
+                    )
+                if raw_frames.shape[-1] in (1, 3, 4):
+                    vid_np = raw_frames[0].float().cpu().numpy()
+                else:
+                    vid_np = raw_frames[0].permute(1, 2, 3, 0).float().cpu().numpy()
+                frame_seq = [vid_np[i] for i in range(vid_np.shape[0])]
             else:
                 frame_seq = raw_frames
 
@@ -2361,11 +2443,11 @@ class UniversalMediaGenerator:
             comps = self._ensure_vae_stage_loaded()
             vae = comps["vae"]
             latents = self._tensors_from_numpy(latent_tensors)["latents"]
-            scaling = float(getattr(getattr(vae, "config", None), "scaling_factor", 1.0) or 1.0)
-            shift = float(getattr(getattr(vae, "config", None), "shift_factor", 0.0) or 0.0)
             with torch.inference_mode():
-                scaled = (latents / scaling) + shift
+                scaled = self._denormalize_vae_latents(vae, latents)
                 decoded = vae.decode(scaled, return_dict=False)[0]
+                if self.media_kind == "image" and decoded.ndim == 5:
+                    decoded = decoded[:, :, 0]
                 if decoded.ndim == 4:
                     img = ((decoded[0].clamp(-1, 1) + 1.0) / 2.0).permute(1, 2, 0).float().cpu().numpy()
                     prune_media_directory(self.media_dir)
@@ -2405,6 +2487,120 @@ class UniversalMediaGenerator:
         val = os.getenv("SHARDAI_SEQUENTIAL_SOLO_DIFFUSION", "1").strip().lower()
         return val not in ("0", "false", "no", "off")
 
+    @staticmethod
+    def _has_compatible_unpack_latents(pipe: Any) -> bool:
+        """Return True when `pipe._unpack_latents` accepts `(latents, height, width, vae_scale_factor)`."""
+        unpack_fn = getattr(pipe, "_unpack_latents", None)
+        if not callable(unpack_fn):
+            return False
+        try:
+            sig = inspect.signature(unpack_fn)
+        except (TypeError, ValueError):
+            return False
+        params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_var_pos = any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
+        )
+        required_pos = [p for p in params if p.default is inspect.Parameter.empty]
+        if not has_var_pos and len(params) < 4:
+            return False
+        if len(required_pos) > 4:
+            return False
+        if len(params) >= 4 and not has_var_pos:
+            if params[1].name in ("num_frames", "latent_num_frames"):
+                return False
+        return True
+
+    @classmethod
+    def _supports_sequential_solo_latent_decode(cls, pipe: Any, pipe_vae: Any) -> bool:
+        """Return True when `pipe` produces latents decodable by `_decode_sequential_solo_latents`."""
+        pipe_name = type(pipe).__name__.lower()
+        vae_name = type(pipe_vae).__name__.lower()
+        vae_cfg = getattr(pipe_vae, "config", None)
+
+        # Flux2 / Flux2Klein require internal `latent_ids` + `vae.bn` + `_unpatchify_latents`.
+        if (
+            "flux2" in pipe_name
+            or "flux2" in vae_name
+            or callable(getattr(pipe, "_unpack_latents_with_ids", None))
+            or callable(getattr(pipe, "_unpatchify_latents", None))
+            or (
+                hasattr(pipe_vae, "bn")
+                and getattr(vae_cfg, "batch_norm_eps", None) is not None
+            )
+        ):
+            return False
+
+        # LTX / LTX2 / CogVideoX require pipeline-internal metadata or audio/timestep decode state.
+        if (
+            "ltx" in pipe_name
+            or "ltx" in vae_name
+            or "cogvideo" in pipe_name
+            or "cogvideo" in vae_name
+            or callable(getattr(pipe, "_denormalize_latents", None))
+        ):
+            return False
+
+        if hasattr(pipe, "_unpack_latents"):
+            return cls._has_compatible_unpack_latents(pipe)
+
+        # Packed-latent Flux / QwenImage pipeline classes without `_unpack_latents` must decode natively.
+        if "flux" in pipe_name or "qwen" in pipe_name:
+            return False
+
+        return True
+
+    @staticmethod
+    def _resolve_pipe_vae_scale_factor(pipe: Any, vae: Any) -> int:
+        """Resolve spatial VAE downsampling factor for `_unpack_latents`."""
+        raw_factor = getattr(pipe, "vae_scale_factor", None)
+        if isinstance(raw_factor, (int, float)) and raw_factor > 0:
+            return int(raw_factor)
+        vae_cfg = getattr(vae, "config", None)
+        spatial = getattr(vae_cfg, "scale_factor_spatial", None)
+        if isinstance(spatial, (int, float)) and spatial > 0:
+            return int(spatial)
+        block_out = getattr(vae_cfg, "block_out_channels", None)
+        if isinstance(block_out, (list, tuple)) and len(block_out) >= 1:
+            return int(2 ** (len(block_out) - 1))
+        dim_mult = getattr(vae_cfg, "dim_mult", None)
+        if isinstance(dim_mult, (list, tuple)) and len(dim_mult) >= 1:
+            return int(2 ** (len(dim_mult) - 1))
+        return 8
+
+    @staticmethod
+    def _denormalize_vae_latents(vae: Any, latents: torch.Tensor) -> torch.Tensor:
+        """Denormalize denoised latents using per-channel `latents_mean`/`latents_std` or scalar scaling."""
+        vae_cfg = getattr(vae, "config", None)
+        raw_mean = getattr(vae_cfg, "latents_mean", None)
+        if raw_mean is None:
+            raw_mean = getattr(vae, "latents_mean", None)
+        raw_std = getattr(vae_cfg, "latents_std", None)
+        if raw_std is None:
+            raw_std = getattr(vae, "latents_std", None)
+
+        raw_scaling = getattr(vae_cfg, "scaling_factor", None)
+        scaling = float(raw_scaling) if raw_scaling not in (None, 0, 0.0) else 1.0
+
+        if raw_mean is not None and raw_std is not None:
+            mean_t = torch.as_tensor(raw_mean, device=latents.device, dtype=latents.dtype)
+            std_t = torch.as_tensor(raw_std, device=latents.device, dtype=latents.dtype)
+            if mean_t.ndim == 1 and latents.ndim >= 2:
+                channels = latents.shape[1]
+                if mean_t.numel() == channels or mean_t.numel() == 1:
+                    mean_t = mean_t.view(1, mean_t.numel(), *([1] * (latents.ndim - 2)))
+                if std_t.numel() == channels or std_t.numel() == 1:
+                    std_t = std_t.view(1, std_t.numel(), *([1] * (latents.ndim - 2)))
+            return (latents * std_t) / scaling + mean_t
+
+        raw_shift = getattr(vae_cfg, "shift_factor", None)
+        shift = float(raw_shift) if raw_shift is not None else 0.0
+        return (latents / scaling) + shift
+
     def _decode_sequential_solo_latents(
         self,
         *,
@@ -2422,16 +2618,17 @@ class UniversalMediaGenerator:
         vae.to(self._device)
         vae.eval()
         vae_dtype = next(vae.parameters()).dtype if any(True for _ in vae.parameters()) else self._dtype
-        scaling = float(getattr(getattr(vae, "config", None), "scaling_factor", 1.0) or 1.0)
-        shift = float(getattr(getattr(vae, "config", None), "shift_factor", 0.0) or 0.0)
         with torch.inference_mode():
             lat = latents.to(device=self._device, dtype=vae_dtype)
-            scaled = (lat / scaling) + shift
+            scaled = self._denormalize_vae_latents(vae, lat)
             decoded = vae.decode(scaled, return_dict=False)[0]
         try:
             vae.to("cpu")
         except Exception:
             pass
+
+        if self.media_kind == "image" and decoded.ndim == 5:
+            decoded = decoded[:, :, 0]
 
         prune_media_directory(self.media_dir)
         stem = f"gen_{secrets.token_hex(16)}"
@@ -2440,7 +2637,7 @@ class UniversalMediaGenerator:
             if image_processor is not None and callable(getattr(image_processor, "postprocess", None)):
                 try:
                     post_imgs = image_processor.postprocess(decoded, output_type="pil")
-                    pil_or_arr = post_imgs[0] if post_imgs else None
+                    pil_or_arr = post_imgs[0] if not _is_empty_media_output(post_imgs) else None
                 except Exception:
                     pil_or_arr = None
             else:
