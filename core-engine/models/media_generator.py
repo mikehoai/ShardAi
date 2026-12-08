@@ -1519,6 +1519,7 @@ class UniversalMediaGenerator:
 
         if (
             self.media_kind == "image"
+            and not input_image_urls
             and self.model_path is not None
             and self.model_path.is_file()
             and self.model_path.suffix.lower() == ".gguf"
