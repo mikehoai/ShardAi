@@ -3267,7 +3267,7 @@ class ModelDownloader:
         if hf_hub_download is None:
             raise RuntimeError("`huggingface_hub` is not installed.")
 
-        if is_valid_gguf_file(target_path, min_bytes=MIN_ONLINE_GGUF_BYTES):
+        if is_complete_gguf_file(target_path, min_bytes=MIN_ONLINE_GGUF_BYTES):
             return target_path
 
         if (
@@ -3278,14 +3278,25 @@ class ModelDownloader:
         ):
             from p2p.lan_seeder import try_prefetch_from_lan_peers
 
+            resolved_models_dir = self.models_dir.resolve()
+            resolved_target = target_path.resolve()
+            rel_mmproj_path = (
+                resolved_target.relative_to(resolved_models_dir).as_posix()
+                if resolved_target.is_relative_to(resolved_models_dir)
+                else effective_mmproj
+            )
             seeded = await try_prefetch_from_lan_peers(
                 peer_urls=self._lan_seed_peers,
-                target_filename=effective_mmproj,
+                target_filename=rel_mmproj_path,
                 dest_path=target_path,
                 room_auth_token=self._lan_seed_token,
             )
-            if seeded is not None and is_valid_gguf_file(seeded, min_bytes=MIN_ONLINE_GGUF_BYTES):
+            if seeded is not None and is_complete_gguf_file(
+                seeded, min_bytes=MIN_ONLINE_GGUF_BYTES
+            ):
                 return seeded
+            if seeded is not None and seeded.is_file() and not is_partial_gguf_shard(seeded):
+                seeded.unlink(missing_ok=True)
 
         if target_path.is_file():
             logger.warning(
@@ -3644,35 +3655,12 @@ class ModelDownloader:
             )
             return DownloadedModelArtifacts(model_path=target_path, mmproj_path=mmproj_path)
 
-        if (
-            len(part_paths) == 1
-            and not is_valid_gguf_file(target_path, min_bytes=MIN_ONLINE_GGUF_BYTES)
-            and self._lan_seed_peers
+        lan_seed_configured = bool(
+            self._lan_seed_peers
             and self._lan_seed_token
             and os.getenv("SHARDAI_LAN_SEED_ENABLED", "1").strip().lower()
             not in ("0", "false", "no", "off")
-        ):
-            from p2p.lan_seeder import try_prefetch_from_lan_peers
-
-            seeded = await try_prefetch_from_lan_peers(
-                peer_urls=self._lan_seed_peers,
-                target_filename=target_path.name,
-                dest_path=target_path,
-                room_auth_token=self._lan_seed_token,
-            )
-            if seeded is not None and is_valid_gguf_file(seeded, min_bytes=MIN_ONLINE_GGUF_BYTES):
-                mmproj_path = await self._ensure_mmproj_downloaded(
-                    model_id=model_id,
-                    repo_id=repo_id,
-                    mmproj_filename=resolved_mmproj,
-                    repo_files=repo_files,
-                    is_vision_catalog=is_vision_catalog,
-                    _emit=_emit,
-                )
-                self._resolved_mmproj_paths[model_id] = mmproj_path
-                self._resolved_mmproj_paths[repo_id] = mmproj_path
-                return DownloadedModelArtifacts(model_path=seeded, mmproj_path=mmproj_path)
-
+        )
         wants_hf_range = (
             shard_range_resolver is not None
             or (shard_layer_start is not None and shard_layer_end is not None)
@@ -3682,6 +3670,7 @@ class ModelDownloader:
             hf_hub_url is not None
             and (self._http_transport is not None or hf_hub_download is _ORIG_HF_HUB_DOWNLOAD)
         )
+        range_fallback_from_error = False
         if wants_hf_range and can_use_hf_range:
             assert hf_hub_url is not None
             part_urls = [
@@ -3691,18 +3680,29 @@ class ModelDownloader:
             hf_headers: dict[str, str] = (
                 dict(build_hf_headers()) if build_hf_headers is not None else {}
             )
-            range_res = await self._ensure_gguf_shard_via_http_range(
-                model_id=model_id,
-                part_urls=part_urls,
-                part_paths=part_paths,
-                base_headers=hf_headers,
-                min_bytes=MIN_ONLINE_GGUF_BYTES,
-                shard_layer_start=shard_layer_start,
-                shard_layer_end=shard_layer_end,
-                shard_range_resolver=shard_range_resolver,
-                _emit=_emit,
-                emit_terminal_completed=False,
-            )
+            range_res: tuple[str, int, str] | None = None
+            try:
+                range_res = await self._ensure_gguf_shard_via_http_range(
+                    model_id=model_id,
+                    part_urls=part_urls,
+                    part_paths=part_paths,
+                    base_headers=hf_headers,
+                    min_bytes=MIN_ONLINE_GGUF_BYTES,
+                    shard_layer_start=shard_layer_start,
+                    shard_layer_end=shard_layer_end,
+                    shard_range_resolver=shard_range_resolver,
+                    _emit=_emit,
+                    emit_terminal_completed=False,
+                )
+            except (httpx.HTTPError, OSError) as range_exc:
+                if not lan_seed_configured:
+                    raise
+                logger.warning(
+                    "HF Range download failed for '%s' (%s); checking LAN seed peers.",
+                    target_path.name,
+                    range_exc,
+                )
+                range_fallback_from_error = True
             if range_res is not None:
                 range_status, range_total_bytes, shard_desc = range_res
                 mmproj_path = await self._ensure_mmproj_downloaded(
@@ -3733,6 +3733,45 @@ class ModelDownloader:
                     )
                 )
                 return DownloadedModelArtifacts(model_path=target_path, mmproj_path=mmproj_path)
+
+        if (
+            len(part_paths) == 1
+            and not is_complete_gguf_file(target_path, min_bytes=MIN_ONLINE_GGUF_BYTES)
+            and (not wants_hf_range or not can_use_hf_range or range_fallback_from_error)
+            and (not is_partial_gguf_shard(target_path) or range_fallback_from_error)
+            and lan_seed_configured
+        ):
+            from p2p.lan_seeder import try_prefetch_from_lan_peers
+
+            resolved_models_dir = self.models_dir.resolve()
+            resolved_target = target_path.resolve()
+            rel_target_path = (
+                resolved_target.relative_to(resolved_models_dir).as_posix()
+                if resolved_target.is_relative_to(resolved_models_dir)
+                else target_path.name
+            )
+            seeded = await try_prefetch_from_lan_peers(
+                peer_urls=self._lan_seed_peers,
+                target_filename=rel_target_path,
+                dest_path=target_path,
+                room_auth_token=self._lan_seed_token,
+            )
+            if seeded is not None and is_complete_gguf_file(
+                seeded, min_bytes=MIN_ONLINE_GGUF_BYTES
+            ):
+                mmproj_path = await self._ensure_mmproj_downloaded(
+                    model_id=model_id,
+                    repo_id=repo_id,
+                    mmproj_filename=resolved_mmproj,
+                    repo_files=repo_files,
+                    is_vision_catalog=is_vision_catalog,
+                    _emit=_emit,
+                )
+                self._resolved_mmproj_paths[model_id] = mmproj_path
+                self._resolved_mmproj_paths[repo_id] = mmproj_path
+                return DownloadedModelArtifacts(model_path=seeded, mmproj_path=mmproj_path)
+            if seeded is not None and seeded.is_file() and not is_partial_gguf_shard(seeded):
+                seeded.unlink(missing_ok=True)
 
         loop = asyncio.get_running_loop()
         final_part_paths: list[Path] = []

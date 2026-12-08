@@ -718,6 +718,7 @@ def _build_private_lan_auth(
     p2p_port: int,
     shard_layer_start: int,
     shard_layer_end: int,
+    seed_port: int | None = None,
 ) -> tuple[str | None, Mapping[str, str] | None]:
     """Compute `(primary_room_auth_token, tokens_by_ip)` for a private-room LAN beacon."""
     if not room_key_hash or not room_key_hash.strip():
@@ -733,6 +734,7 @@ def _build_private_lan_auth(
         shard_layer_start=shard_layer_start,
         shard_layer_end=shard_layer_end,
         ip_addresses=["127.0.0.1", *local_ips],
+        seed_port=seed_port,
     )
     canonical_primary = normalize_canonical_ip(primary_ip) or primary_ip
     primary_token = tokens_by_ip.get(canonical_primary)
@@ -746,6 +748,7 @@ def _build_private_lan_auth(
             shard_layer_start=shard_layer_start,
             shard_layer_end=shard_layer_end,
             ip_address=primary_ip,
+            seed_port=seed_port,
         )
     return primary_token, tokens_by_ip
 
@@ -5364,6 +5367,8 @@ class LocalNodeRuntime:
         *,
         bind_host: str = "0.0.0.0",
         room_id: str = "public",
+        room_key_hash: str | None = None,
+        is_private: bool = False,
     ) -> int | None:
         """Start dedicated LAN HTTP Range seed server for authenticated room peers."""
         if not _is_lan_seed_enabled():
@@ -5375,11 +5380,29 @@ class LocalNodeRuntime:
             minimum=0,
             maximum=65535,
         )
+        effective_room_key_hash = (
+            room_key_hash.strip()
+            if isinstance(room_key_hash, str) and room_key_hash.strip()
+            else None
+        )
         srv = LanSeedHttpServer(
             models_dir=self.model_downloader.models_dir,
             peer_id_fn=lambda: self.node_id or f"peer-{self.p2p_listen_port or 49152}",
             room_id_fn=lambda: room_id or self.room_id or "public",
-            room_hash_fn=lambda: _resolve_lan_seed_room_hash_for_room(room_id or self.room_id or "public"),
+            room_hash_fn=lambda: _resolve_lan_seed_room_hash_for_room(
+                room_id or self.room_id or "public",
+                room_key_hash=(
+                    effective_room_key_hash
+                    if effective_room_key_hash is not None
+                    else self.room_key_hash
+                ),
+                is_private=bool(
+                    is_private
+                    or self.is_private
+                    or effective_room_key_hash is not None
+                    or self.room_key_hash is not None
+                ),
+            ),
         )
         port = await srv.start(bind_host=bind_host, port=req_port)
         self._lan_seed_server = srv
@@ -5604,6 +5627,7 @@ class LocalNodeRuntime:
                                 p2p_port=active_beacon.p2p_port,
                                 shard_layer_start=active_beacon.shard_layer_start,
                                 shard_layer_end=active_beacon.shard_layer_end,
+                                seed_port=active_beacon.seed_port,
                             )
                         updated_beacon = dataclasses.replace(
                             active_beacon,
@@ -7261,10 +7285,15 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 is_private=announced_room_key_hash is not None,
                 room_key_hash=announced_room_key_hash,
             )
-        if lan_seed_urls:
+        seed_room_hash = _resolve_lan_seed_room_hash_for_room(
+            request.room_id,
+            room_key_hash=announced_room_key_hash,
+            is_private=announced_room_key_hash is not None,
+        )
+        if lan_seed_urls and seed_room_hash:
             runtime.model_downloader.configure_lan_seed_peers(
                 lan_seed_urls,
-                compute_lan_seed_token(_resolve_lan_seed_room_hash_for_room(request.room_id)),
+                compute_lan_seed_token(seed_room_hash),
             )
         else:
             runtime.model_downloader.configure_lan_seed_peers([], "")
@@ -7514,6 +7543,22 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
 
         # 7. Advertise on LAN (UDP beacon always; zeroconf DNS-SD broadcast in OFFLINE_MODE or
         #    explicit LAN mode) & merge LAN-discovered peers (preserving primary/backup roles).
+        lan_seed_port: int | None = None
+        if (
+            _is_lan_seed_enabled()
+            and not request.is_unlisted
+            and (network_status == NetworkStatus.LAN_ONLY or request.network_mode == NetworkMode.LAN)
+        ):
+            try:
+                lan_seed_port = await runtime.start_lan_seed_server(
+                    bind_host=runtime.p2p_bind_host or "0.0.0.0",
+                    room_id=request.room_id,
+                    room_key_hash=room_key_hash,
+                    is_private=is_private_room,
+                )
+            except Exception as seed_exc:
+                logger.debug("Could not start LAN seed HTTP server: %s", seed_exc)
+
         room_auth_token: str | None = None
         room_auth_tokens_by_ip: Mapping[str, str] | None = None
         if is_private_room and room_key_hash:
@@ -7525,20 +7570,8 @@ async def _start_node_unlocked(request: StartNodeRequest) -> NodeStatusResponse:
                 p2p_port=bound_port,
                 shard_layer_start=final_start,
                 shard_layer_end=final_end,
+                seed_port=lan_seed_port,
             )
-        lan_seed_port: int | None = None
-        if (
-            _is_lan_seed_enabled()
-            and not request.is_unlisted
-            and (network_status == NetworkStatus.LAN_ONLY or request.network_mode == NetworkMode.LAN)
-        ):
-            try:
-                lan_seed_port = await runtime.start_lan_seed_server(
-                    bind_host=runtime.p2p_bind_host or "0.0.0.0",
-                    room_id=request.room_id,
-                )
-            except Exception as seed_exc:
-                logger.debug("Could not start LAN seed HTTP server: %s", seed_exc)
 
         lan_beacon = LanRoomBeacon(
             node_id=request.node_id,
@@ -7784,8 +7817,27 @@ def _is_lan_seed_enabled() -> bool:
     )
 
 
-def _resolve_lan_seed_room_hash_for_room(room_id: str) -> str:
-    """Compute a deterministic room secret digest for `X-ShardAi-Room-Auth` verification."""
+def _resolve_lan_seed_room_hash_for_room(
+    room_id: str,
+    *,
+    room_key_hash: str | None = None,
+    is_private: bool = False,
+) -> str:
+    """Resolve the HMAC key material for `X-ShardAi-Room-Auth` verification.
+
+    Private rooms strictly use their secret `room_key_hash` (never falling back
+    to the plaintext `room_id`). Public rooms derive a deterministic digest from
+    `room_id`.
+    """
+    cleaned_key_hash = (
+        room_key_hash.strip()
+        if isinstance(room_key_hash, str) and room_key_hash.strip()
+        else None
+    )
+    if cleaned_key_hash is not None:
+        return cleaned_key_hash
+    if is_private:
+        return ""
     room_val = (room_id or "public").strip() or "public"
     hashed = hash_room_key(room_val)
     if hashed:
@@ -7795,7 +7847,11 @@ def _resolve_lan_seed_room_hash_for_room(room_id: str) -> str:
 
 def _resolve_lan_seed_room_hash() -> str:
     """Resolve deterministic LAN seed room secret hash for the active runtime room."""
-    return _resolve_lan_seed_room_hash_for_room(runtime.room_id or "public")
+    return _resolve_lan_seed_room_hash_for_room(
+        runtime.room_id or "public",
+        room_key_hash=runtime.room_key_hash,
+        is_private=bool(runtime.is_private or runtime.room_key_hash),
+    )
 
 
 @app.get("/p2p/seed/manifest", response_model=SeedManifestResponse)
@@ -7808,6 +7864,11 @@ async def get_lan_seed_manifest(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="LAN model seeding is disabled on this node.",
         )
+    if runtime.state != NodeState.RUNNING:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LAN model seeding is unavailable while node is not running.",
+        )
     room_hash = _resolve_lan_seed_room_hash()
     if not verify_lan_seed_token(x_shardai_room_auth, room_hash):
         raise HTTPException(
@@ -7815,9 +7876,12 @@ async def get_lan_seed_manifest(
             detail="Invalid or missing X-ShardAi-Room-Auth token.",
         )
     seeder = LanModelSeeder(runtime.model_downloader.models_dir)
-    return seeder.build_manifest(
-        peer_id=runtime.node_id or f"peer-{runtime.p2p_listen_port}",
-        room_id=runtime.room_id or "public",
+    peer_id = runtime.node_id or f"peer-{runtime.p2p_listen_port}"
+    room_id = runtime.room_id or "public"
+    return await asyncio.to_thread(
+        seeder.build_manifest,
+        peer_id=peer_id,
+        room_id=room_id,
     )
 
 
@@ -7833,6 +7897,11 @@ async def get_lan_seed_file(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="LAN model seeding is disabled on this node.",
         )
+    if runtime.state != NodeState.RUNNING:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LAN model seeding is unavailable while node is not running.",
+        )
     room_hash = _resolve_lan_seed_room_hash()
     if not verify_lan_seed_token(x_shardai_room_auth, room_hash):
         raise HTTPException(
@@ -7842,7 +7911,7 @@ async def get_lan_seed_file(
 
     seeder = LanModelSeeder(runtime.model_downloader.models_dir)
     try:
-        file_path = seeder.resolve_safe_file(rel_path)
+        file_path = await asyncio.to_thread(seeder.resolve_safe_file, rel_path)
     except PermissionError as perm_exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -7854,7 +7923,7 @@ async def get_lan_seed_file(
             detail=str(not_found_exc),
         ) from not_found_exc
 
-    total_size = int(file_path.stat().st_size)
+    total_size = await asyncio.to_thread(lambda: int(file_path.stat().st_size))
     try:
         byte_range = parse_http_range_header(range_header, total_size)
     except ValueError as range_exc:

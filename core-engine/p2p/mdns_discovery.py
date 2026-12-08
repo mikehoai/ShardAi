@@ -101,13 +101,17 @@ def compute_lan_beacon_auth_token(
     shard_layer_start: int,
     shard_layer_end: int,
     ip_address: str,
+    seed_port: int | None = None,
 ) -> str:
     """Compute an HMAC-SHA256 authentication tag for a private-room LAN beacon."""
     if not isinstance(room_key_hash, str) or not room_key_hash.strip():
         raise ValueError("room_key_hash must be a non-empty string")
+    if isinstance(seed_port, bool):
+        raise ValueError("seed_port must be an integer or None")
     canonical_ip = normalize_canonical_ip(ip_address)
     if canonical_ip is None:
         raise ValueError("ip_address must be a valid IPv4 or IPv6 address")
+    normalized_seed_port: int | None = int(seed_port) if seed_port is not None else None
     normalized_key = room_key_hash.strip().encode("utf-8")
     canonical_payload = json.dumps(
         [
@@ -119,6 +123,7 @@ def compute_lan_beacon_auth_token(
             int(shard_layer_start),
             int(shard_layer_end),
             canonical_ip,
+            normalized_seed_port,
         ],
         separators=(",", ":"),
         ensure_ascii=False,
@@ -153,6 +158,11 @@ def verify_lan_beacon_auth_token(beacon: dict[str, Any], room_key_hash: str) -> 
     shard_layer_end = _parse_strict_beacon_int(beacon.get("shard_layer_end"))
     if p2p_port is None or shard_layer_start is None or shard_layer_end is None:
         return False
+    seed_port: int | None = None
+    if "seed_port" in beacon and beacon.get("seed_port") is not None:
+        seed_port = _parse_strict_beacon_int(beacon.get("seed_port"))
+        if seed_port is None:
+            return False
     expected = compute_lan_beacon_auth_token(
         room_key_hash,
         room_id=room_id,
@@ -162,6 +172,7 @@ def verify_lan_beacon_auth_token(beacon: dict[str, Any], room_key_hash: str) -> 
         shard_layer_start=shard_layer_start,
         shard_layer_end=shard_layer_end,
         ip_address=canonical_ip,
+        seed_port=seed_port,
     )
     return hmac.compare_digest(token.strip(), expected)
 
@@ -176,6 +187,7 @@ def build_lan_beacon_auth_tokens_by_ip(
     shard_layer_start: int,
     shard_layer_end: int,
     ip_addresses: Iterable[str] | None = None,
+    seed_port: int | None = None,
 ) -> Mapping[str, str]:
     """Build an immutable mapping of canonical local IP -> HMAC `room_auth_token`."""
     candidates = (
@@ -197,6 +209,7 @@ def build_lan_beacon_auth_tokens_by_ip(
             shard_layer_start=shard_layer_start,
             shard_layer_end=shard_layer_end,
             ip_address=canonical_ip,
+            seed_port=seed_port,
         )
     return MappingProxyType(tokens)
 

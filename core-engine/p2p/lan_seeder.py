@@ -17,11 +17,12 @@ import asyncio
 from dataclasses import dataclass
 import hashlib
 import hmac
+import json
 import logging
 import os
 from pathlib import Path
 import re
-from typing import Callable, Iterable
+from typing import BinaryIO, Callable, Iterable
 from urllib.parse import parse_qs, urlsplit
 
 import httpx  # type: ignore[import-not-found]
@@ -35,8 +36,10 @@ _MAX_SEED_CHUNK_BYTES: int = 8 * 1024 * 1024  # 8 MiB per streaming chunk
 
 def compute_lan_seed_token(room_key_hash: str) -> str:
     """Derive a deterministic HMAC-SHA256 LAN seed token scoped to `room_key_hash`."""
+    if not isinstance(room_key_hash, str) or not room_key_hash.strip():
+        return ""
     return hmac.new(
-        room_key_hash.encode("utf-8"),
+        room_key_hash.strip().encode("utf-8"),
         b"shardai-lan-seed-v1",
         hashlib.sha256,
     ).hexdigest()
@@ -44,9 +47,16 @@ def compute_lan_seed_token(room_key_hash: str) -> str:
 
 def verify_lan_seed_token(provided: str | None, room_key_hash: str) -> bool:
     """Constant-time verification of `X-ShardAi-Room-Auth` for LAN model seeding."""
-    if not provided or not isinstance(provided, str) or not room_key_hash:
+    if (
+        not provided
+        or not isinstance(provided, str)
+        or not isinstance(room_key_hash, str)
+        or not room_key_hash.strip()
+    ):
         return False
-    expected = compute_lan_seed_token(room_key_hash)
+    expected = compute_lan_seed_token(room_key_hash.strip())
+    if not expected:
+        return False
     return hmac.compare_digest(provided.strip(), expected)
 
 
@@ -106,6 +116,23 @@ def parse_http_range_header(range_header: str | None, total_size: int) -> ByteRa
     return ByteRangeSpec(start=start, end=min(end, total_size - 1))
 
 
+def _is_non_seedable_filename(filename: str) -> bool:
+    """Return True for hidden files, temp artifacts, and shard sidecar manifests."""
+    return (
+        not filename
+        or filename.startswith(".")
+        or filename.endswith((".tmp", ".part", ".shard.json"))
+    )
+
+
+def _has_partial_shard_sidecar(file_path: Path) -> bool:
+    """Return True if `file_path` has an accompanying `.shard.json` partial manifest."""
+    try:
+        return (file_path.parent / f".{file_path.name}.shard.json").is_file()
+    except OSError:
+        return False
+
+
 def _fast_sha256_prefix(file_path: Path, sample_bytes: int = 65536) -> str:
     """Compute a 16-char hex digest of header + file size without hashing multi-GB files."""
     st = file_path.stat()
@@ -124,16 +151,22 @@ class LanModelSeeder:
 
     def resolve_safe_file(self, rel_path: str) -> Path:
         """Resolve `rel_path` strictly inside `self.models_dir`, rejecting traversal."""
-        cleaned = (rel_path or "").strip().lstrip("/")
+        cleaned = (rel_path or "").strip().replace("\\", "/").lstrip("/")
         if not cleaned or ".." in Path(cleaned).parts:
             raise PermissionError("Path traversal rejected in LAN seed request.")
         candidate = (self.models_dir / cleaned).resolve()
         if not candidate.is_relative_to(self.models_dir):
             raise PermissionError("Target file escapes models directory.")
+        if _is_non_seedable_filename(candidate.name):
+            raise PermissionError(f"File '{candidate.name}' is not shareable.")
         if candidate.suffix.lower() not in _ALLOWED_SEED_SUFFIXES:
             raise PermissionError(f"File extension {candidate.suffix!r} is not shareable.")
         if not candidate.is_file():
             raise FileNotFoundError(f"Seed file not found: {cleaned}")
+        if _has_partial_shard_sidecar(candidate):
+            raise PermissionError(
+                f"Partial GGUF shard '{candidate.name}' cannot be seeded as a complete file."
+            )
         return candidate
 
     def build_manifest(self, *, peer_id: str, room_id: str) -> SeedManifestResponse:
@@ -142,17 +175,20 @@ class LanModelSeeder:
         if not self.models_dir.is_dir():
             return SeedManifestResponse(peer_id=peer_id, room_id=room_id, files=entries)
 
-        for root, _, files in os.walk(self.models_dir, followlinks=False):
+        for root, dirs, files in os.walk(self.models_dir, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
             root_path = Path(root).resolve()
             if not root_path.is_relative_to(self.models_dir):
                 continue
             for fname in sorted(files):
-                if fname.endswith(".tmp") or fname.endswith(".part"):
+                if _is_non_seedable_filename(fname):
                     continue
                 fpath = (root_path / fname).resolve()
                 if not fpath.is_file() or not fpath.is_relative_to(self.models_dir):
                     continue
                 if fpath.suffix.lower() not in _ALLOWED_SEED_SUFFIXES:
+                    continue
+                if _has_partial_shard_sidecar(fpath):
                     continue
                 size = int(fpath.stat().st_size)
                 if size <= 0:
@@ -168,6 +204,11 @@ class LanModelSeeder:
         return SeedManifestResponse(peer_id=peer_id, room_id=room_id, files=entries)
 
 
+def _normalize_seed_rel_path(raw_path: str) -> str:
+    """Normalize a relative model path for repo-scoped manifest matching."""
+    return (raw_path or "").strip().replace("\\", "/").lstrip("/")
+
+
 async def try_prefetch_from_lan_peers(
     *,
     peer_urls: Iterable[str],
@@ -179,17 +220,35 @@ async def try_prefetch_from_lan_peers(
 ) -> Path | None:
     """Attempt to download a model file (or byte range) from an authenticated LAN peer.
 
-    Returns `dest_path` on success, or `None` if no peer hosts the matching file so
-    the caller falls back transparently to HuggingFace Hub.
+    `target_filename` must match a manifest entry's normalized relative path inside
+    `models_dir` (exact repo-scoped match, never a bare basename fallback). Returns
+    `dest_path` on success after verifying `Content-Length`, transferred byte count,
+    and `sha256_prefix`, or `None` so the caller falls back cleanly.
     """
-    if not room_auth_token:
+    if not room_auth_token or not room_auth_token.strip():
         return None
-    headers: dict[str, str] = {"X-ShardAi-Room-Auth": room_auth_token}
+    normalized_target = _normalize_seed_rel_path(target_filename)
+    if (
+        not normalized_target
+        or ".." in Path(normalized_target).parts
+        or _is_non_seedable_filename(Path(normalized_target).name)
+    ):
+        return None
+    if byte_range is not None:
+        req_start, req_end = int(byte_range[0]), int(byte_range[1])
+        if req_start < 0 or req_end < req_start:
+            return None
+
+    headers: dict[str, str] = {"X-ShardAi-Room-Auth": room_auth_token.strip()}
     timeout = httpx.Timeout(timeout_seconds, connect=min(3.0, timeout_seconds))
 
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         for base_url in peer_urls:
-            base = base_url.rstrip("/")
+            base = base_url.strip().rstrip("/")
+            if not base:
+                continue
+            tmp_path = dest_path.with_name(f"{dest_path.name}.lanseed.tmp")
+            replaced = False
             try:
                 man_resp = await client.get(f"{base}/p2p/seed/manifest", headers=headers)
                 if man_resp.status_code != 200:
@@ -199,41 +258,150 @@ async def try_prefetch_from_lan_peers(
                     (
                         f
                         for f in manifest.files
-                        if f.rel_path == target_filename
-                        or Path(f.rel_path).name == Path(target_filename).name
+                        if _normalize_seed_rel_path(f.rel_path) == normalized_target
                     ),
                     None,
                 )
-                if matched is None:
+                if matched is None or _is_non_seedable_filename(Path(matched.rel_path).name):
                     continue
 
                 req_headers = dict(headers)
+                clamped_end = 0
+                req_start = 0
                 if byte_range is not None:
-                    req_headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+                    req_start, req_end = int(byte_range[0]), int(byte_range[1])
+                    if req_start >= matched.size_bytes:
+                        continue
+                    clamped_end = min(req_end, matched.size_bytes - 1)
+                    expected_bytes = (clamped_end - req_start) + 1
+                    req_headers["Range"] = f"bytes={req_start}-{clamped_end}"
+                else:
+                    expected_bytes = matched.size_bytes
 
-                dest_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path = dest_path.with_name(f"{dest_path.name}.lanseed.tmp")
+                await asyncio.to_thread(dest_path.parent.mkdir, parents=True, exist_ok=True)
+                await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+
                 async with client.stream(
                     "GET",
                     f"{base}/p2p/seed/file",
                     params={"rel_path": matched.rel_path},
                     headers=req_headers,
                 ) as stream_resp:
-                    if stream_resp.status_code not in (200, 206):
+                    expected_status = 206 if byte_range is not None else 200
+                    if stream_resp.status_code != expected_status:
                         continue
-                    with tmp_path.open("wb") as out_fh:
+
+                    raw_cl = stream_resp.headers.get("content-length")
+                    if raw_cl is None:
+                        logger.debug(
+                            "LAN peer seed response missing Content-Length from %s", base
+                        )
+                        continue
+                    try:
+                        content_len = int(raw_cl.strip())
+                    except ValueError:
+                        logger.debug(
+                            "LAN peer seed invalid Content-Length %r from %s", raw_cl, base
+                        )
+                        continue
+                    if content_len != expected_bytes:
+                        logger.debug(
+                            "LAN peer seed Content-Length mismatch for '%s': got %d, expected %d",
+                            matched.rel_path,
+                            content_len,
+                            expected_bytes,
+                        )
+                        continue
+
+                    if byte_range is not None:
+                        raw_cr = stream_resp.headers.get("content-range", "")
+                        expected_cr = f"bytes {req_start}-{clamped_end}/{matched.size_bytes}"
+                        if raw_cr.strip().lower() != expected_cr.lower():
+                            logger.debug(
+                                "LAN peer seed Content-Range mismatch for '%s': got %r, expected %r",
+                                matched.rel_path,
+                                raw_cr,
+                                expected_cr,
+                            )
+                            continue
+
+                    bytes_written = 0
+                    exceeded = False
+                    out_fh = await asyncio.to_thread(tmp_path.open, "wb")
+                    try:
                         async for chunk in stream_resp.aiter_bytes(_MAX_SEED_CHUNK_BYTES):
-                            out_fh.write(chunk)
-                os.replace(tmp_path, dest_path)
+                            if not chunk:
+                                continue
+                            bytes_written += len(chunk)
+                            if bytes_written > expected_bytes:
+                                exceeded = True
+                                break
+                            await asyncio.to_thread(out_fh.write, chunk)
+                    finally:
+                        try:
+                            await asyncio.to_thread(out_fh.close)
+                        except BaseException:
+                            out_fh.close()
+                            raise
+
+                    if exceeded or bytes_written != expected_bytes:
+                        logger.debug(
+                            "LAN peer seed byte count mismatch for '%s': wrote %d, expected %d",
+                            matched.rel_path,
+                            bytes_written,
+                            expected_bytes,
+                        )
+                        continue
+
+                if byte_range is None:
+                    actual_prefix = await asyncio.to_thread(_fast_sha256_prefix, tmp_path)
+                    if not hmac.compare_digest(actual_prefix, matched.sha256_prefix):
+                        logger.warning(
+                            "LAN peer seed sha256_prefix mismatch for '%s' from %s",
+                            matched.rel_path,
+                            base,
+                        )
+                        continue
+                elif req_start == 0 and bytes_written >= min(65536, matched.size_bytes):
+                    def _compute_range_prefix() -> str:
+                        h = hashlib.sha256()
+                        h.update(str(matched.size_bytes).encode("ascii"))
+                        with tmp_path.open("rb") as fh:
+                            h.update(fh.read(65536))
+                        return h.hexdigest()[:16]
+
+                    actual_prefix = await asyncio.to_thread(_compute_range_prefix)
+                    if not hmac.compare_digest(actual_prefix, matched.sha256_prefix):
+                        logger.warning(
+                            "LAN peer seed range sha256_prefix mismatch for '%s' from %s",
+                            matched.rel_path,
+                            base,
+                        )
+                        continue
+
+                def _finalize_replace() -> None:
+                    os.replace(tmp_path, dest_path)
+                    if byte_range is None:
+                        sidecar = dest_path.parent / f".{dest_path.name}.shard.json"
+                        sidecar.unlink(missing_ok=True)
+
+                await asyncio.to_thread(_finalize_replace)
+                replaced = True
                 logger.info(
                     "Pre-fetched '%s' (%d bytes) over LAN peer seed %s",
                     matched.rel_path,
-                    dest_path.stat().st_size,
+                    bytes_written,
                     base,
                 )
                 return dest_path
             except Exception as exc:
                 logger.debug("LAN peer seed fetch skipped for %s: %s", base, exc)
+            finally:
+                if not replaced:
+                    try:
+                        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
+                    except BaseException:
+                        tmp_path.unlink(missing_ok=True)
     return None
 
 
@@ -364,9 +532,12 @@ class LanSeedHttpServer:
             parsed = urlsplit(target)
             seeder = LanModelSeeder(self._models_dir)
             if parsed.path == "/p2p/seed/manifest":
-                manifest = seeder.build_manifest(
-                    peer_id=self._peer_id_fn(),
-                    room_id=self._room_id_fn(),
+                peer_id = self._peer_id_fn()
+                room_id = self._room_id_fn()
+                manifest = await asyncio.to_thread(
+                    seeder.build_manifest,
+                    peer_id=peer_id,
+                    room_id=room_id,
                 )
                 await self._send_json_or_error(
                     writer,
@@ -383,10 +554,13 @@ class LanSeedHttpServer:
             query = parse_qs(parsed.query, keep_blank_values=False)
             rel_path = (query.get("rel_path") or [""])[0]
             try:
-                file_path = seeder.resolve_safe_file(rel_path)
+                file_path = await asyncio.to_thread(seeder.resolve_safe_file, rel_path)
             except PermissionError as perm_exc:
                 await self._send_json_or_error(
-                    writer, 403, "Forbidden", f'{{"detail":"{perm_exc}"}}'.encode("utf-8")
+                    writer,
+                    403,
+                    "Forbidden",
+                    json.dumps({"detail": str(perm_exc)}).encode("utf-8"),
                 )
                 return
             except FileNotFoundError:
@@ -395,7 +569,7 @@ class LanSeedHttpServer:
                 )
                 return
 
-            total_size = int(file_path.stat().st_size)
+            total_size = await asyncio.to_thread(lambda: int(file_path.stat().st_size))
             try:
                 byte_range = parse_http_range_header(req_headers.get("range"), total_size)
             except ValueError as range_exc:
@@ -403,7 +577,7 @@ class LanSeedHttpServer:
                     writer,
                     416,
                     "Range Not Satisfiable",
-                    f'{{"detail":"{range_exc}"}}'.encode("utf-8"),
+                    json.dumps({"detail": str(range_exc)}).encode("utf-8"),
                     extra_headers={"Content-Range": f"bytes */{total_size}"},
                 )
                 return
@@ -426,16 +600,33 @@ class LanSeedHttpServer:
             writer.write(("\r\n".join(resp_hdrs) + "\r\n\r\n").encode("ascii"))
             await writer.drain()
 
-            with file_path.open("rb") as fh:
-                fh.seek(start_pos)
+            def _open_and_seek() -> BinaryIO:
+                handle = file_path.open("rb")
+                try:
+                    handle.seek(start_pos)
+                    return handle
+                except Exception:
+                    handle.close()
+                    raise
+
+            fh = await asyncio.to_thread(_open_and_seek)
+            try:
                 left = remaining
                 while left > 0:
-                    data = fh.read(min(_STREAM_READ_CHUNK_BYTES, left))
+                    data = await asyncio.to_thread(
+                        fh.read, min(_STREAM_READ_CHUNK_BYTES, left)
+                    )
                     if not data:
                         break
                     left -= len(data)
                     writer.write(data)
                     await writer.drain()
+            finally:
+                try:
+                    await asyncio.to_thread(fh.close)
+                except BaseException:
+                    fh.close()
+                    raise
         except Exception as exc:
             logger.debug("LanSeedHttpServer client connection error: %s", exc)
         finally:
